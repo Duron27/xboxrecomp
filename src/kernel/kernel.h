@@ -88,6 +88,9 @@ enum {
 #ifndef STATUS_NOT_IMPLEMENTED
 #define STATUS_NOT_IMPLEMENTED          ((NTSTATUS)0xC0000002L)
 #endif
+#ifndef STATUS_INFO_LENGTH_MISMATCH
+#define STATUS_INFO_LENGTH_MISMATCH     ((NTSTATUS)0xC0000004L)
+#endif
 #ifndef STATUS_INVALID_HANDLE
 #define STATUS_INVALID_HANDLE           ((NTSTATUS)0xC0000008L)
 #endif
@@ -814,6 +817,7 @@ void     xbox_GuestCpuPart(void);
 int      xbox_GuestCpuHeld(void);
 int      xbox_GuestCpuIsGuestThread(void);
 int      xbox_GuestCpuRelease(int kind, uint32_t where);   /* 1 if it was held */
+int      xbox_KernelOrdinalMayBlock(uint32_t ordinal);     /* waits, sleeps, I/O, suspend */
 void     xbox_GuestCpuAcquire(void);
 void     xbox_GuestCpuBlocked(void);   /* a bridge blocks inside a non-blocking ordinal */
 void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag set */
@@ -891,6 +895,9 @@ KIRQL   __fastcall xbox_KfRaiseIrql(KIRQL NewIrql);
  * line for the whole processor on hardware, not just for one thread. */
 int     xbox_IrqlBlocksInterrupts(void);
 int     xbox_IrqlRaisedCount(void);
+/* This thread is at PASSIVE_LEVEL and not in an ISR: where the Xbox kernel
+ * would deliver a suspend APC. */
+int     xbox_IrqlIsPassive(void);
 int     xbox_IrqlEnterInterrupt(int level);     /* around host-run ISRs and DPCs */
 /* The one-CPU DISPATCH gate (kernel_hal.c), on under RECOMP_DISPATCH_GATE=1.
  * Off (the default) the entries below succeed and take nothing. */
@@ -913,6 +920,7 @@ enum {
     XBOX_IRQ_VBLANK,
     XBOX_IRQ_APU,
     XBOX_IRQ_OHCI,
+    XBOX_IRQ_NIC,
     XBOX_IRQ_LINES
 };
 /* What xbox_IrqPost tells the device model to do. */

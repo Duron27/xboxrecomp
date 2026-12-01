@@ -9,6 +9,7 @@
  * EEPROM-based encryption on PC.
  */
 
+#include "../net/nvnet.h"
 #include "kernel.h"
 #include <stdlib.h>
 #include <string.h>
@@ -206,7 +207,11 @@ static void tz_init(void)
         struct tm lt;
         tzset();
         if (localtime_r(&now, &lt))
+#if defined(__XSDK__)
+            s_tz.bias = 0;                  /* newlib's tm has no zone offset */
+#else
             s_tz.bias = (int32_t)(-lt.tm_gmtoff / 60);
+#endif
         tz_name4(s_tz.std_name, tzname[0]);
         tz_name4(s_tz.dlt_name, tzname[1]);
     }
@@ -225,9 +230,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
 
     switch (ValueIndex) {
     case XC_LANGUAGE:
-        /* English = 1 */
+        /* EEPROM language: 1 English, 2 Japanese, 3 German, 4 French,
+         * 5 Spanish, 6 Italian, 7 Korean, 8 Chinese, 9 Portuguese.
+         * RECOMP_LANGUAGE picks it; English otherwise. */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = 1;
+            const char *lang = getenv("RECOMP_LANGUAGE");
+            int l = lang ? atoi(lang) : 1;
+            *(PULONG)Value = (l >= 1 && l <= 9) ? (ULONG)l : 1u;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
@@ -311,6 +320,38 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         }
         break;
 
+    case 0x100:     /* XC_FACTORY_SERIAL_NUMBER: 12 ASCII digits */
+        if (ValueLength >= 12) {
+            memcpy(Value, "000000000000", 12);
+            if (Type) *Type = 3;
+            if (ResultLength) *ResultLength = 12;
+        }
+        break;
+
+    case 0x101:     /* XC_FACTORY_ETHERNET_ADDR: what XNET programs the MAC with */
+        if (ValueLength >= 6) {
+            xbox_NicMacAddress((uint8_t *)Value);
+            if (Type) *Type = 3;
+            if (ResultLength) *ResultLength = 6;
+        }
+        break;
+
+    case 0x103:     /* XC_FACTORY_AV_REGION: NTSC-M, matching XC_VIDEO */
+        if (ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = 0x00400100;
+            if (Type) *Type = 4;
+            if (ResultLength) *ResultLength = sizeof(ULONG);
+        }
+        break;
+
+    case 0x104:     /* XC_FACTORY_GAME_REGION: North America */
+        if (ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = 1;
+            if (Type) *Type = 4;
+            if (ResultLength) *ResultLength = sizeof(ULONG);
+        }
+        break;
+
     case XC_MAX_OS: {
         /* The whole user-settings block (EEPROM 0x60..), which XAPI reads in
          * one go: checksum, bias, std/dlt names, 8 reserved, std/dlt dates,
@@ -377,8 +418,9 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(
 ULONG __stdcall xbox_PhyGetLinkState(BOOLEAN Verify)
 {
     (void)Verify;
-    /* Return link up, 100 Mbps, full duplex */
-    return 0x01; /* XNET_ETHERNET_LINK_ACTIVE */
+    /* Link up, 100 Mbit, full duplex: XNET_ETHERNET_LINK_ACTIVE (1) |
+     * 100MBPS (2) | FULL_DUPLEX (8), what the NIC model's PHY reports. */
+    return 0x0B;
 }
 
 NTSTATUS __stdcall xbox_PhyInitialize(BOOLEAN ForceReset, PVOID Param2)

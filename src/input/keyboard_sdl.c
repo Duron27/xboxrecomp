@@ -152,6 +152,8 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
         }
         if (ev->key.keysym.mod & KMOD_GUI)
             return;
+        if (ev->key.keysym.sym == SDLK_ESCAPE && SDL_GetRelativeMouseMode())
+            SDL_SetRelativeMouseMode(SDL_FALSE);
         vk = xbox_InputSdlKeyToVk(ev->key.keysym.sym);
         if (vk) {
             xbox_InputKeySet(vk, 1);
@@ -171,8 +173,20 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
         if (vk)
             xbox_InputKeySet(vk, 0);
         return;
+    case SDL_MOUSEMOTION:
+        /* Only while grabbed: a pointer crossing the window is not aim. */
+        if (SDL_GetRelativeMouseMode())
+            xbox_InputMouseMove(ev->motion.xrel, ev->motion.yrel);
+        return;
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
+        /* A click grabs the mouse for mouse look (Esc lets it go). The
+         * grabbing click is not passed to the game. */
+        if (ev->type == SDL_MOUSEBUTTONDOWN && !SDL_GetRelativeMouseMode()
+            && !getenv("RECOMP_NO_MOUSE_LOOK")) {
+            SDL_SetRelativeMouseMode(SDL_TRUE);
+            return;
+        }
         /* Mouse buttons are in the same table, for bindings that name
          * them. SDL captures the mouse while a button is down, so the
          * release arrives even outside the window. */
@@ -186,8 +200,10 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
          * for ever (Cmd-Tab, Mission Control, Cmd-H, Cmd-M). */
         if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST
             || ev->window.event == SDL_WINDOWEVENT_HIDDEN
-            || ev->window.event == SDL_WINDOWEVENT_MINIMIZED)
+            || ev->window.event == SDL_WINDOWEVENT_MINIMIZED) {
             xbox_InputKeysClear();
+            SDL_SetRelativeMouseMode(SDL_FALSE);
+        }
         return;
     }
 }

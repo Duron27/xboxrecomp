@@ -53,4 +53,8 @@ else()
         target_link_libraries(platform PUBLIC m)   # feclearexcept etc.; libSystem has them on macOS
     endif()
     target_compile_options(platform PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
+    if(XSDK)
+        # Xbox 360: the POSIX calls newlib on xsdk lacks.
+        target_sources(platform PRIVATE xsdk_compat/xsdk_compat.c)
+    endif()
 endif()

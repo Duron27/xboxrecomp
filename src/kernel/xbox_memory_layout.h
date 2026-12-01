@@ -276,6 +276,18 @@ int xbox_VehMmioFault(void *exception_pointers);
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault);
 #endif
 
+/* The same registers, reached directly: for a CPU that does not run guest
+ * code on the host (the interpreter, on PC and on the Xbox 360), so every
+ * guest load and store passes through C and nothing has to fault.
+ *   xbox_MmioOwns   1 when guest VA va is a register the runtime models right
+ *                   now (APU, AC'97 bus master, OHCI, NIC, the guarded NV2A
+ *                   PGRAPH page while a trap is up); 0 means plain memory.
+ *   xbox_MmioRead / xbox_MmioWrite  size 1, 2, 4 or 8; 0 if not owned.
+ * Device semantics are exactly those of the fault path. */
+int xbox_MmioOwns(uint32_t va);
+int xbox_MmioRead(uint32_t va, int size, uint64_t *out);
+int xbox_MmioWrite(uint32_t va, int size, uint64_t val);
+
 /* Dump the guest call stack and abort if the title has not exited within
  * RECOMP_WATCHDOG_SECS seconds. Call from the thread that runs guest code;
  * does nothing unless that variable is set. */
@@ -340,7 +352,8 @@ void xbox_WatchInit(void);
  * an XBOX_ANSI_STRING, and a title dereferences its Buffer -- the CRT reads
  * it to work out the running image's path. The struct was declared without
  * anything to point at, so Buffer held whatever was in that page. */
-#define KDATA_XE_IMAGE_BUF      0x4B0  /* image path text (up to 64 bytes) */
+#define KDATA_XE_IMAGE_BUF      0x700  /* image path text (up to 256 bytes) */
+#define KDATA_XE_IMAGE_BUF_SIZE 0x100
 
 /** Size of the simulated Xbox stack (8 MB).
  *  Increased from 1 MB because failed RECOMP_ICALL indirect calls
@@ -405,6 +418,7 @@ typedef union RecompXmm {
 #define XBOX_REGION_PRCB_OFF    0x00061000u  /* zeroed KPCR Prcb stand-in */
 #define XBOX_REGION_TLSBLK_OFF  0x00070000u  /* image TLS block */
 #define XBOX_REGION_STACK_OFF   0x00080000u  /* main stack */
+#define XBOX_REGION_TIB_OFF     0x00062000u  /* main TIB, native execution only */
 extern uint32_t g_xbox_region_base;
 extern uint32_t g_xbox_stack_base;
 extern uint32_t g_xbox_stack_size;
@@ -448,6 +462,15 @@ extern uint32_t g_xbox_stack_size;
  * it. */
 #define XBOX_TIB_MAIN       0x00004000
 extern RECOMP_TLS uint32_t g_fs_base;
+/* The main thread's TIB: XBOX_TIB_MAIN, or a region page natively. */
+extern uint32_t g_xbox_tib_main;
+/* Native execution (xbeloader): identity-mapped, executable guest memory.
+ * Call before xbox_MemoryLayoutInit. */
+void xbox_MemoryLayoutSetNative(int enable);
+int xbox_MemoryLayoutIsNative(void);
+/* Whether xbox_MemoryLayoutInit has mapped guest memory. Not the same as
+ * xbox_GetMemoryBase() != NULL, which is NULL natively (guest 0 = host 0). */
+int xbox_MemoryLayoutReady(void);
 #define XBOX_FS_BASE        g_fs_base
 
 #define XBOX_STACK_BASE     g_xbox_stack_base

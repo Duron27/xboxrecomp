@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "platform/host_time.h"
 
 /* ============================================================================
  * Thread Start Wrapper
@@ -33,6 +34,8 @@ typedef struct _XBOX_THREAD_START_INFO {
 static DWORD WINAPI xbox_thread_wrapper(LPVOID lpParameter)
 {
     XBOX_THREAD_START_INFO info = *(XBOX_THREAD_START_INFO*)lpParameter;
+
+    xbox_HostThreadPlace(XBOX_THREAD_GUEST);
 
     /* Free the start info before calling the routine - the routine may
      * never return (calling PsTerminateSystemThread instead) */
@@ -196,6 +199,27 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
         ms = (DWORD)(diff / 10000);
     }
 
+    {   /* RECOMP_SLEEP_STATS: what lengths the title sleeps for, every 2 s */
+        static int on = -1;
+        static volatile LONG hist[8];
+        static DWORD t0;
+        if (on < 0) on = getenv("RECOMP_SLEEP_STATS") != NULL;
+        if (on) {
+            int b = ms <= 1 ? 0 : ms <= 5 ? 1 : ms <= 10 ? 2 : ms <= 20 ? 3 : ms <= 50 ? 4
+                  : ms <= 100 ? 5 : ms <= 500 ? 6 : 7;
+            DWORD now = GetTickCount();
+            InterlockedIncrement(&hist[b]);
+            if (!t0) t0 = now;
+            if (now - t0 >= 2000) {
+                t0 = now;
+                fprintf(stderr, "  [SLEEP] 2s: <=1ms %ld <=5 %ld <=10 %ld <=20 %ld <=50 %ld <=100 %ld <=500 %ld more %ld\n",
+                        InterlockedExchange(&hist[0], 0), InterlockedExchange(&hist[1], 0),
+                        InterlockedExchange(&hist[2], 0), InterlockedExchange(&hist[3], 0),
+                        InterlockedExchange(&hist[4], 0), InterlockedExchange(&hist[5], 0),
+                        InterlockedExchange(&hist[6], 0), InterlockedExchange(&hist[7], 0));
+            }
+        }
+    }
     if (Alertable) {
         DWORD result = SleepEx(ms, TRUE);
         if (result == WAIT_IO_COMPLETION)

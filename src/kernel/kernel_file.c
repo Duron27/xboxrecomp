@@ -28,6 +28,24 @@
 #include <sys/statvfs.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include <ctype.h>
+/* A directory search matches as FATX does, ignoring case. newlib (the Xbox
+ * 360 build) has no FNM_CASEFOLD: both sides lower-cased instead. */
+static int fnmatch_nocase(const char *pattern, const char *name)
+{
+#if defined(FNM_CASEFOLD)
+    return fnmatch(pattern, name, FNM_CASEFOLD);
+#else
+    char p[512], n[512];
+    size_t i;
+    for (i = 0; pattern[i] && i < sizeof p - 1; i++) p[i] = (char)tolower((unsigned char)pattern[i]);
+    p[i] = 0;
+    for (i = 0; name[i] && i < sizeof n - 1; i++) n[i] = (char)tolower((unsigned char)name[i]);
+    n[i] = 0;
+    return fnmatch(p, n, 0);
+#endif
+}
+#include <sched.h>
 #endif
 
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
@@ -96,6 +114,23 @@ static int xbox_is_cache_partition_image(const char *name)
     return name[14] == '\0';
 }
 
+/* "\Device\Harddisk0\PartitionN\" with N in 3..5 and nothing after the
+ * separator: the root directory of the utility volume. XAPI's
+ * XMountUtilityDrive formats through the device ("PartitionN") and then
+ * checks the cluster size through the root ("PartitionN\"); the path layer
+ * gives the root a real host directory, so the image-file test above never
+ * sees it, and the check read the 16 KB default against a 64 KB format. */
+static int xbox_is_cache_partition_root(const char *p)
+{
+    static const char head[] = "\\device\\harddisk0\\partition";
+    int i;
+    if (!p) return 0;
+    for (i = 0; head[i]; i++)
+        if ((p[i] | (head[i] == '\\' ? 0 : 0x20)) != head[i]) return 0;
+    if (p[i] < '3' || p[i] > '5') return 0;
+    return p[i + 1] == '\\' && p[i + 2] == '\0';
+}
+
 /* Volume handles opened on a cache partition. The free-space open of a
  * partition is redirected to the directory holding its image (see
  * NtCreateFile), so by the time NtQueryVolumeInformationFile sees the handle
@@ -139,6 +174,55 @@ uint32_t g_xbox_last_file_error;
 uint32_t xbox_LastFileError(void)
 {
     return g_xbox_last_file_error;
+}
+
+/* The volume queries besides the size, as a FATX volume answers them. Both
+ * backends. A CRT's stat() asks for the volume (serial number for st_dev)
+ * after opening a file, and treats a failure as a failed stat: xUrQuan
+ * opened its content packages, got STATUS_NOT_IMPLEMENTED here and quit.
+ * One serial for every volume. The strings are WCHAR, as in the kernel's structures. Returns 1 when handled. */
+#ifndef STATUS_BUFFER_TOO_SMALL
+#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
+#endif
+static int fs_info_common(int cls, void *buf, ULONG len, PXBOX_IO_STATUS_BLOCK ios, NTSTATUS *st)
+{
+    unsigned char *b = (unsigned char *)buf;
+    static const char fsname[] = "FATX";
+    ULONG need, i;
+    switch (cls) {
+    case XboxFileFsVolumeInformation:        /* time 8, serial 4, label len 4, objects 1 (+pad), label */
+        need = 18;
+        if (len < need) { *st = STATUS_BUFFER_TOO_SMALL; break; }
+        memset(b, 0, need);
+        b[8] = 0x78; b[9] = 0x56; b[10] = 0x34; b[11] = 0x12;
+        *st = STATUS_SUCCESS;
+        break;
+    case XboxFileFsDeviceInformation:        /* device type 4, characteristics 4 */
+        need = 8;
+        if (len < need) { *st = STATUS_BUFFER_TOO_SMALL; break; }
+        memset(b, 0, need);
+        b[0] = 0x07;                         /* FILE_DEVICE_DISK */
+        *st = STATUS_SUCCESS;
+        break;
+    case XboxFileFsAttributeInformation:     /* attributes 4, max component 4, name len 4, name */
+        need = 12;
+        if (len < need) { *st = STATUS_BUFFER_TOO_SMALL; break; }
+        memset(b, 0, need);
+        b[0] = 0x02;                         /* FILE_CASE_PRESERVED_NAMES */
+        b[4] = 42;                           /* FATX's longest name */
+        if (len >= need + 8) {
+            b[8] = 8;
+            for (i = 0; i < 4; i++) { b[12 + 2 * i] = (unsigned char)fsname[i]; b[13 + 2 * i] = 0; }
+            need += 8;
+        }
+        *st = STATUS_SUCCESS;
+        break;
+    default:
+        return 0;
+    }
+    ios->Status = *st;
+    ios->Information = *st == STATUS_SUCCESS ? need : 0;
+    return 1;
 }
 
 #if defined(_WIN32)
@@ -658,6 +742,32 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
             return STATUS_SUCCESS;
         }
+        case XboxFileInternalInformation: {
+            /* IndexNumber: unique per file on the volume (XAPI's
+             * GetFileInformationByHandle reads it as nFileIndex). */
+            BY_HANDLE_FILE_INFORMATION fi;
+            if (Length < 8) return STATUS_INFO_LENGTH_MISMATCH;
+            if (!GetFileInformationByHandle(FileHandle, &fi))
+                return STATUS_UNSUCCESSFUL;
+            ((LARGE_INTEGER *)FileInformation)->LowPart = fi.nFileIndexLow;
+            ((LARGE_INTEGER *)FileInformation)->HighPart = (LONG)fi.nFileIndexHigh;
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = 8;
+            return STATUS_SUCCESS;
+        }
+        case 7:     /* FileEaInformation: EaSize; FATX has no extended attributes */
+        case 16:    /* FileModeInformation: the open's mode bits, none kept */
+            if (Length < 4) return STATUS_INFO_LENGTH_MISMATCH;
+            *(ULONG *)FileInformation = 0;
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = 4;
+            return STATUS_SUCCESS;
+        case 17:    /* FileAlignmentInformation: the device's buffer alignment */
+            if (Length < 4) return STATUS_INFO_LENGTH_MISMATCH;
+            *(ULONG *)FileInformation = 0;      /* FILE_BYTE_ALIGNMENT */
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = 4;
+            return STATUS_SUCCESS;
         default:
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryInformationFile: unhandled class %d", FileInformationClass);
@@ -802,7 +912,40 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             ULARGE_INTEGER free_bytes, total_bytes, total_free;
             ULONG spc = cache_vol_take(FileHandle, 0)
                       ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
-            if (GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free)) {
+            ULONGLONG fatx_total = 0;
+            /* A raw partition (an image file) answers with the geometry of
+             * the FATX volume on it, as the console's FATX driver does: the
+             * superblock's sectors-per-cluster, and the partition's size.
+             * XAPI formats the utility partition with the cluster size the
+             * XBE header asks for and then checks the mounted volume reports
+             * exactly that; answered with the default, Crimson Skies took the
+             * mismatch for a failed format and went to the dashboard. */
+            {
+                LARGE_INTEGER cur, zero, sz;
+                uint8_t sb[12];
+                DWORD got = 0;
+                zero.QuadPart = 0;
+                if (SetFilePointerEx(FileHandle, zero, &cur, FILE_CURRENT)) {
+                    if (SetFilePointerEx(FileHandle, zero, NULL, FILE_BEGIN)
+                            && ReadFile(FileHandle, sb, sizeof sb, &got, NULL)
+                            && got == sizeof sb && !memcmp(sb, "FATX", 4)) {
+                        ULONG v = (ULONG)sb[8] | (ULONG)sb[9] << 8
+                                | (ULONG)sb[10] << 16 | (ULONG)sb[11] << 24;
+                        if (v && v <= 1024 && !(v & (v - 1)))
+                            spc = v;
+                        if (GetFileSizeEx(FileHandle, &sz))
+                            fatx_total = (ULONGLONG)sz.QuadPart;
+                    }
+                    SetFilePointerEx(FileHandle, cur, NULL, FILE_BEGIN);
+                }
+            }
+            if (fatx_total) {
+                ULONGLONG cs = (ULONGLONG)XBOX_BYTES_PER_SECTOR * spc;
+                info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
+                info->SectorsPerAllocationUnit = spc;
+                info->TotalAllocationUnits.QuadPart = fatx_total / cs;
+                info->AvailableAllocationUnits.QuadPart = fatx_total / cs;
+            } else if (GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free)) {
                 info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
                 info->SectorsPerAllocationUnit = spc;
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
@@ -818,7 +961,11 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);
             return STATUS_SUCCESS;
         }
-        default:
+        default: {
+            NTSTATUS fst;
+            if (fs_info_common((int)FsInformationClass, FsInformation, Length, IoStatusBlock, &fst))
+                return fst;
+        }
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryVolumeInformationFile: unhandled class %d", FsInformationClass);
             return STATUS_NOT_IMPLEMENTED;
@@ -849,7 +996,11 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
 
     if (!GetFileAttributesExW(win_path, GetFileExInfoStandard, &fad)) {
         DWORD err = GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+        /* Kept apart, as NT does: a title's mkdir -p creates the parents
+         * only on PATH_NOT_FOUND (see the POSIX version below). */
+        if (err == ERROR_PATH_NOT_FOUND)
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        if (err == ERROR_FILE_NOT_FOUND)
             return STATUS_OBJECT_NAME_NOT_FOUND;
         return STATUS_UNSUCCESSFUL;
     }
@@ -1262,6 +1413,126 @@ static int posix_obj_path(PXBOX_OBJECT_ATTRIBUTES oa, char* host_path, size_t n)
     return xbox_translate_path(xbox_path, host_path, (DWORD)n) ? 1 : 0;
 }
 
+/* Share access, as the console's I/O manager enforces it on open files.
+ *
+ * Every open of a regular file asks for some of read, write and delete
+ * access and grants others some of the same through its ShareAccess. A new
+ * open fails with STATUS_SHARING_VIOLATION when an existing one does not
+ * share what it asks for, or it does not share what an existing one holds.
+ * POSIX has none of this, and unlink() removes a file another handle is
+ * still writing. Titles depend on the refusal: the Homebrew Store's cover
+ * loader DeleteFile()s a cover cache file it finds empty, which on the
+ * console fails while the downloader holds it (shared read and write, not
+ * delete) -- here it deleted every cover mid-download.
+ *
+ * Opens that ask only for attributes or synchronize are not checked, as on
+ * NT. Directories are left out. Keyed by device and inode. */
+#define SHARE_READ   1u
+#define SHARE_WRITE  2u
+#define SHARE_DELETE 4u
+#define SHARE_SLOTS  2048
+typedef struct { HANDLE h; dev_t dev; ino_t ino; unsigned acc, share; int writer; off_t committed; } ShareOpen;
+static ShareOpen s_share[SHARE_SLOTS];
+static volatile int s_share_lock;
+
+static void share_lock(void)   { while (__atomic_exchange_n(&s_share_lock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void share_unlock(void) { __atomic_store_n(&s_share_lock, 0, __ATOMIC_RELEASE); }
+
+static unsigned share_access_kinds(ACCESS_MASK a)
+{
+    unsigned k = 0;
+    if (a & (0x0001u | 0x0020u | 0x80000000u | 0x20000000u | 0x10000000u)) k |= SHARE_READ;
+    if (a & (0x0002u | 0x0004u | 0x40000000u | 0x10000000u))               k |= SHARE_WRITE;
+    if (a & (0x00010000u | 0x10000000u))                                    k |= SHARE_DELETE;
+    return k;
+}
+
+/* Whether an open asking for `acc` and sharing `share` may join the opens
+ * of dev/ino. */
+static int share_allows(dev_t dev, ino_t ino, unsigned acc, unsigned share)
+{
+    int i, ok = 1;
+    if (!acc)
+        return 1;
+    share_lock();
+    for (i = 0; i < SHARE_SLOTS && ok; i++) {
+        const ShareOpen *o = &s_share[i];
+        if (!o->h || o->dev != dev || o->ino != ino || !o->acc)
+            continue;
+        if ((acc & ~o->share) || (o->acc & ~share))
+            ok = 0;
+    }
+    share_unlock();
+    return ok;
+}
+
+static void share_add(HANDLE h, int fd, unsigned acc, unsigned share, int writer, off_t committed)
+{
+    struct stat st;
+    int i;
+    if (!acc || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        return;
+    share_lock();
+    for (i = 0; i < SHARE_SLOTS; i++)
+        if (!s_share[i].h) {
+            s_share[i].h = h; s_share[i].dev = st.st_dev; s_share[i].ino = st.st_ino;
+            s_share[i].acc = acc; s_share[i].share = share;
+            s_share[i].writer = writer; s_share[i].committed = committed;
+            break;
+        }
+    share_unlock();
+}
+
+static void share_drop(HANDLE h)
+{
+    int i;
+    share_lock();
+    for (i = 0; i < SHARE_SLOTS; i++)
+        if (s_share[i].h == h)
+            s_share[i].h = NULL;
+    share_unlock();
+}
+
+/* FATX keeps a file's size in its directory entry and writes it when the
+ * writer closes the file; another open sees the committed size. A title can
+ * rely on it: the Homebrew Store's downloader streams a cover into its cache
+ * file in 64 KB flushes while the cover loader polls the same file every
+ * frame, taking an empty file as "not yet". With the live size the loader
+ * read the first flush and showed half a cover.
+ *
+ * So while a handle that created or overwrote a file is open, reads through
+ * every other handle end at the size the file had when that writer opened
+ * it. Returns that size, or -1 for no limit. */
+static off_t share_read_limit(HANDLE h, int fd)
+{
+    struct stat st;
+    off_t lim = -1;
+    int i;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        return -1;
+    share_lock();
+    for (i = 0; i < SHARE_SLOTS; i++) {
+        const ShareOpen *o = &s_share[i];
+        if (o->h && o->h != h && o->writer && o->dev == st.st_dev && o->ino == st.st_ino
+                && (lim < 0 || o->committed < lim))
+            lim = o->committed;
+    }
+    share_unlock();
+    return lim;
+}
+
+/* For an open of host_path: 0, or STATUS_SHARING_VIOLATION. */
+static NTSTATUS share_check_path(const char *host_path, unsigned acc, unsigned share)
+{
+    struct stat st;
+    if (!acc || stat(host_path, &st) != 0 || !S_ISREG(st.st_mode))
+        return 0;
+    if (share_allows(st.st_dev, st.st_ino, acc, share))
+        return 0;
+    g_xbox_last_file_error = 32u;           /* ERROR_SHARING_VIOLATION */
+    return (NTSTATUS)0xC0000043u;
+}
+
 NTSTATUS __stdcall xbox_NtCreateFile(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
@@ -1269,7 +1540,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     ULONG CreateDisposition, ULONG CreateOptions)
 {
     char host_path[MAX_PATH];
-    (void)AllocationSize; (void)FileAttributes; (void)ShareAccess;
+    unsigned share_acc = share_access_kinds(DesiredAccess), share_mode = ShareAccess & 7u;
+    (void)AllocationSize; (void)FileAttributes;
 
     if (!FileHandle || !ObjectAttributes)
         return STATUS_INVALID_PARAMETER;
@@ -1277,6 +1549,15 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    struct stat pre_st;
+    int existed = stat(host_path, &pre_st) == 0;
+    if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE)) {
+        NTSTATUS sv = share_check_path(host_path, share_acc, share_mode);
+        if (sv) {
+            if (IoStatusBlock) { IoStatusBlock->Status = sv; IoStatusBlock->Information = 0; }
+            return sv;
+        }
     }
 
     int fd;
@@ -1307,7 +1588,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         }
     }
 
-    int cache_volume = 0;
+    int cache_volume = (CreateOptions & XBOX_FILE_DIRECTORY_FILE)
+                    && xbox_is_cache_partition_root(get_xbox_path(ObjectAttributes));
     /* A partition device opened as a directory: the volume, for a free-space
      * query, rather than the image's bytes. As in the Win32 backend, the
      * directory holding the image answers that. */
@@ -1381,6 +1663,12 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     *FileHandle = w32_open_handle(fd, host_path);
     if (cache_volume && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
         cache_vol_mark(*FileHandle);
+    if (*FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
+        share_add(*FileHandle, fd, share_acc, share_mode,
+                  (share_acc & SHARE_WRITE) && (disposition_overwrites(CreateDisposition)
+                                             || CreateDisposition == XBOX_FILE_CREATE
+                                             || (CreateDisposition == XBOX_FILE_OPEN_IF && !existed)),
+                  0);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1408,6 +1696,19 @@ NTSTATUS __stdcall xbox_NtReadFile(
     if (ByteOffset && ByteOffset->QuadPart >= 0)
         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
+    {
+        off_t lim = share_read_limit(FileHandle, fd);
+        if (lim >= 0) {
+            off_t pos = lseek(fd, 0, SEEK_CUR);
+            if (pos >= lim) Length = 0;
+            else if ((off_t)Length > lim - pos) Length = (ULONG)(lim - pos);
+            if (!Length) {
+                IoStatusBlock->Information = 0;
+                IoStatusBlock->Status = STATUS_END_OF_FILE;
+                return STATUS_END_OF_FILE;
+            }
+        }
+    }
     ssize_t n = read(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
@@ -1447,7 +1748,12 @@ NTSTATUS __stdcall xbox_NtWriteFile(
 
     ssize_t n = write(fd, Buffer, Length);
     if (n < 0) {
-        XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
+        static int shown;
+        if (shown++ < 20) {
+            const char *p = w32_handle_path(FileHandle);
+            fprintf(stderr, "  [FILE] write of %lu bytes to %s failed: %s\n",
+                    (unsigned long)Length, p ? p : "?", strerror(errno));
+        }
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
         IoStatusBlock->Information = 0;
         return STATUS_UNSUCCESSFUL;
@@ -1468,6 +1774,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
          * back as the next handle, which must not inherit this search. */
         xbox_dir_context_drop(Handle);
         cache_vol_take(Handle, 1);
+        share_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1479,6 +1786,11 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     char host_path[MAX_PATH];
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    {   /* A delete is an open for DELETE access. */
+        NTSTATUS sv = share_check_path(host_path, SHARE_DELETE, SHARE_READ | SHARE_WRITE | SHARE_DELETE);
+        if (sv)
+            return sv;
+    }
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", host_path);
     if (unlink(host_path) == 0) return STATUS_SUCCESS;
     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
@@ -1489,7 +1801,6 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
     HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FileInformation, ULONG Length, XBOX_FILE_INFORMATION_CLASS FileInformationClass)
 {
-    (void)Length;
     if (!IoStatusBlock || !FileInformation)
         return STATUS_INVALID_PARAMETER;
 
@@ -1551,6 +1862,27 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
             return STATUS_SUCCESS;
         }
+        case XboxFileInternalInformation:
+            /* IndexNumber: unique per file on the volume (XAPI's
+             * GetFileInformationByHandle reads it as nFileIndex). */
+            if (Length < 8) return STATUS_INFO_LENGTH_MISMATCH;
+            *(uint64_t *)FileInformation = (uint64_t)st.st_ino;
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = 8;
+            return STATUS_SUCCESS;
+        case 7:     /* FileEaInformation: EaSize; FATX has no extended attributes */
+        case 16:    /* FileModeInformation: the open's mode bits, none kept */
+            if (Length < 4) return STATUS_INFO_LENGTH_MISMATCH;
+            *(ULONG *)FileInformation = 0;
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = 4;
+            return STATUS_SUCCESS;
+        case 17:    /* FileAlignmentInformation: the device's buffer alignment */
+            if (Length < 4) return STATUS_INFO_LENGTH_MISMATCH;
+            *(ULONG *)FileInformation = 0;      /* FILE_BYTE_ALIGNMENT */
+            IoStatusBlock->Status = STATUS_SUCCESS;
+            IoStatusBlock->Information = 4;
+            return STATUS_SUCCESS;
         default:
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryInformationFile: unhandled class %d", FileInformationClass);
@@ -1751,7 +2083,11 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             IoStatusBlock->Information = sizeof(XBOX_FILE_FS_SIZE_INFORMATION);
             return STATUS_SUCCESS;
         }
-        default:
+        default: {
+            NTSTATUS fst;
+            if (fs_info_common((int)FsInformationClass, FsInformation, Length, IoStatusBlock, &fst))
+                return fst;
+        }
             xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                 "NtQueryVolumeInformationFile: unhandled class %d", FsInformationClass);
             return STATUS_NOT_IMPLEMENTED;
@@ -1780,8 +2116,27 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
         return STATUS_INVALID_PARAMETER;
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
-    if (stat(host_path, &st) != 0)
+    if (stat(host_path, &st) != 0) {
+        /* NT tells the two misses apart, and titles branch on it: a missing
+         * parent folder is OBJECT_PATH_NOT_FOUND (win32 3), only a missing
+         * leaf is OBJECT_NAME_NOT_FOUND (win32 2). Conker's mkdir -p
+         * (sub_001F1E80) creates the parents only on 3; given 2 for
+         * Z:\texture\frontend\tips it created the leaf alone, failed, and
+         * put up its disc-error screen. */
+        char parent[MAX_PATH];
+        char *slash;
+        struct stat pst;
+        if (errno == ENOTDIR)
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        snprintf(parent, sizeof parent, "%s", host_path);
+        slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = '\0';
+            if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode))
+                return STATUS_OBJECT_PATH_NOT_FOUND;
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
 
     unix_to_filetime(st.st_ctime, 0, &FileInformation->CreationTime);
     unix_to_filetime(st.st_atime, 0, &FileInformation->LastAccessTime);
@@ -1891,7 +2246,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
             continue;
-        if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
+        if (fnmatch_nocase(ctx->pattern, de->d_name) == 0)
             break;
     }
 

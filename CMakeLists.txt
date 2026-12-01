@@ -26,6 +26,15 @@ add_compile_definitions(
 
 # ── Runtime Libraries ─────────────────────────────────────────
 
+# Guest address model (src/kernel/xbox_va.h). OFF: guest memory is one window
+# at a fixed host offset (PC). ON: a per-MB table of host blocks -- the Xbox 360
+# build, where pointers are 32-bit and nothing maps at a chosen address, and
+# the PC build that tests it. Must be the same for every runtime library.
+option(XBOXRECOMP_GUEST_TABLE "Guest memory through the address table (Xbox 360 model)" OFF)
+if(XBOXRECOMP_GUEST_TABLE)
+    add_compile_definitions(XBOX_GUEST_TABLE=1)
+endif()
+
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
 # Win32 host primitives. Carries no Xbox semantics; provides the foundation
 # the kernel HLE and the graphics/audio/input layers build on.
@@ -60,11 +69,15 @@ add_subdirectory(src/nv2a)
 # drives these registers directly, so a pad only exists if they do.
 add_subdirectory(src/usb)
 
+# Network: the MCPX Ethernet controller behind a libslirp NAT.
+add_subdirectory(src/net)
+
 # Input: Xbox gamepad → XInput
 add_subdirectory(src/input)
 
 # Shared FMV player (Media Foundation -> D3D8 texture)
 add_subdirectory(src/video)
+add_subdirectory(src/vulkan)
 
 # ── Umbrella target ───────────────────────────────────────────
 
@@ -77,11 +90,19 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_dsound
     xbox_input
     xbox_usb
+    xbox_net
     xbox_apu
     xbox_nv2a
     xbox_video
 )
+if(TARGET xbox_nv2a_vk)
+    list(APPEND XBOXRECOMP_LIBS xbox_nv2a_vk)
+endif()
 add_library(xboxrecomp INTERFACE)
+if(XBOXRECOMP_GUEST_TABLE)
+    # Consumers (the loader, a game target) must agree on the model.
+    target_compile_definitions(xboxrecomp INTERFACE XBOX_GUEST_TABLE=1)
+endif()
 if(UNIX AND NOT APPLE)
     # The archives call each other both ways (the APU reaches the kernel's
     # memory map, the kernel raises the APU's interrupt). GNU ld scans each

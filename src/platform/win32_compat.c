@@ -16,6 +16,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 
 #include "win32_compat.h"
+#include "host_time.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -31,12 +32,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <limits.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#elif defined(__XSDK__)
+/* Xbox 360 (xsdk): no sysinfo, rlimits or memfd; see the __XSDK__ cases. */
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -287,6 +293,8 @@ typedef struct w32_object {
     int             exited;
     DWORD           exit_code;
     int             suspend_count;
+    int             suspend_ack;   /* target saw the suspend signal (atomic) */
+    pid_t           ktid;          /* Linux tid once running; 0 before */
     pthread_cond_t  gate;
     LPTHREAD_START_ROUTINE start;
     LPVOID          start_param;
@@ -609,6 +617,12 @@ void w32_handle_set_path(HANDLE h, const char *host_path)
  * there, -1 on failure; *after is the limit in force, read back. */
 int w32_raise_fd_limit(unsigned long long *before, unsigned long long *after)
 {
+#if defined(__XSDK__)
+    /* No per-process descriptor limit to raise. */
+    if (before) *before = 0;
+    if (after)  *after  = 0;
+    return 0;
+#else
     struct rlimit rl;
     rlim_t was, want;
 
@@ -648,6 +662,7 @@ int w32_raise_fd_limit(unsigned long long *before, unsigned long long *after)
         return -1;
     if (after) *after = (unsigned long long)rl.rlim_cur;
     return rl.rlim_cur > was ? 1 : -1;
+#endif
 }
 
 BOOL CloseHandle(HANDLE h)
@@ -1039,11 +1054,98 @@ static DWORD_PTR process_mask_capture(void)
     return mask;
 }
 
+#if defined(__linux__)
+/* ── Thread priorities on the host ─────────────────────────
+ *
+ * The console schedules strictly by priority on one CPU: an idle-priority
+ * thread runs only when nothing else can. With the title's threads sharing a
+ * host core (RECOMP_GUEST_CPUS=one) Linux gave every thread an equal share,
+ * so a CRI idle counter (priority -15, a loop with no kernel call) took half
+ * the core from Crash Nitro Kart's main thread. Each level becomes a nice
+ * value, wide apart because the console's levels are strict, and idle
+ * becomes SCHED_IDLE.
+ *
+ * Titles lower a thread and raise it again, and Linux lets an unprivileged
+ * process lower a nice value only within RLIMIT_NICE. A change that cannot
+ * be undone would leave a thread stuck low (a SCHED_IDLE thread on a busy
+ * core barely runs, and whoever waits on it hangs), so this is all or
+ * nothing: on only if RLIMIT_NICE reaches nice -10 (a limit of 30, e.g.
+ * "<user> - nice -10" in /etc/security/limits.d). RECOMP_GUEST_PRIO=0 turns
+ * it off. */
+static int host_priority_mode(void)
+{
+    static int mode = -1;   /* 1 on, 0 off */
+    if (mode < 0) {
+        const char *e = getenv("RECOMP_GUEST_PRIO");
+        struct rlimit rl;
+        mode = 0;
+        if (e && !strcmp(e, "0")) {
+            /* off */
+        } else if (getrlimit(RLIMIT_NICE, &rl) == 0) {
+            if (rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                setrlimit(RLIMIT_NICE, &rl);
+                getrlimit(RLIMIT_NICE, &rl);
+            }
+            if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= 30) {
+                mode = 1;
+                fprintf(stderr, "  [KERNEL] guest thread priorities map to host nice"
+                                " levels (idle = SCHED_IDLE)\n");
+            } else {
+                fprintf(stderr, "  [KERNEL] guest thread priorities not applied:"
+                                " RLIMIT_NICE is %ld, needs 30 (add \"%s - nice -10\" to"
+                                " /etc/security/limits.d/ and log in again)\n",
+                        (long)rl.rlim_cur, getenv("USER") ? getenv("USER") : "<user>");
+            }
+        }
+    }
+    return mode;
+}
+
+static void host_priority_apply(w32_object *o)
+{
+    struct sched_param sp = { 0 };
+    int nice;
+    pid_t tid = o->ktid;
+
+    if (!tid || !host_priority_mode())
+        return;
+    switch (o->priority) {
+    case THREAD_PRIORITY_TIME_CRITICAL: nice = -10; break;
+    case THREAD_PRIORITY_HIGHEST:       nice = -6;  break;
+    case THREAD_PRIORITY_ABOVE_NORMAL:  nice = -3;  break;
+    case THREAD_PRIORITY_BELOW_NORMAL:  nice = 3;   break;
+    case THREAD_PRIORITY_LOWEST:        nice = 6;   break;
+    case THREAD_PRIORITY_IDLE:          nice = 19;  break;
+    default:                            nice = 0;   break;
+    }
+    if (o->priority == THREAD_PRIORITY_IDLE) {
+        setpriority(PRIO_PROCESS, (id_t)tid, nice);
+        sched_setscheduler(tid, SCHED_IDLE, &sp);
+    } else {
+        /* Back to SCHED_OTHER first: nice means nothing under SCHED_IDLE. */
+        if (sched_getscheduler(tid) == SCHED_IDLE)
+            sched_setscheduler(tid, SCHED_OTHER, &sp);
+        if (setpriority(PRIO_PROCESS, (id_t)tid, nice) != 0) {
+            static int warned;
+            if (!warned++)
+                fprintf(stderr, "  [KERNEL] setpriority(%d, %d) failed: %s\n",
+                        (int)tid, nice, strerror(errno));
+        }
+    }
+}
+#endif
+
 static void *thread_trampoline(void *arg)
 {
     w32_object *o = (w32_object *)arg;
+    xbox_HostThreadPlace(XBOX_THREAD_SERVICE);   /* until the thread says otherwise */
     t_self_obj = o;
     t_tid      = o->tid;
+#if defined(__linux__)
+    o->ktid    = (pid_t)syscall(SYS_gettid);
+    host_priority_apply(o);     /* a priority set before the thread ran */
+#endif
 
 #if defined(__linux__)
     /* The process mask, not the creator's: see process_mask_capture. */
@@ -1139,31 +1241,92 @@ DWORD ResumeThread(HANDLE h)
     if (!o || o->kind != K_THREAD) return (DWORD)-1;
     pthread_mutex_lock(&o->lock);
     DWORD prev = (DWORD)o->suspend_count;
-    if (o->suspend_count > 0 && --o->suspend_count == 0)
-        pthread_cond_broadcast(&o->gate);
+    if (o->suspend_count > 0) {
+        __atomic_store_n(&o->suspend_count, o->suspend_count - 1, __ATOMIC_RELEASE);
+        if (o->suspend_count == 0)
+            pthread_cond_broadcast(&o->gate);
+    }
     pthread_mutex_unlock(&o->lock);
     return prev;
 }
 
+/* ── Suspending another thread ──────────────────────────────
+ *
+ * POSIX cannot stop another thread from outside. A host that can (the native
+ * loader) registers a signal with w32_SetSuspendSignal; the target's handler
+ * either parks at once (w32_SuspendPark, when it interrupted guest code at a
+ * point the Xbox kernel would deliver its suspend APC) or acknowledges
+ * (w32_SuspendAck) and parks the next time it returns to guest code. Xbox
+ * titles rely on it: on the one-CPU console a suspended thread cannot run
+ * again until resumed, and CRI middleware (Crash Nitro Kart's movies)
+ * suspends its server threads to edit their state without locks. Counted
+ * only, those threads kept running and the title hung at its intro movie. */
+static int s_suspend_sig;
+
+void w32_SetSuspendSignal(int sig) { s_suspend_sig = sig; }
+
+int w32_SuspendPending(void)
+{
+    w32_object *o = t_self_obj;
+    return o && __atomic_load_n(&o->suspend_count, __ATOMIC_ACQUIRE) > 0;
+}
+
+void w32_SuspendAck(void)
+{
+    w32_object *o = t_self_obj;
+    if (o)
+        __atomic_store_n(&o->suspend_ack, 1, __ATOMIC_RELEASE);
+}
+
+void w32_SuspendPark(void)
+{
+    w32_object *o = t_self_obj;
+    if (!o)
+        return;
+    __atomic_store_n(&o->suspend_ack, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&o->lock);
+    while (o->suspend_count > 0)
+        pthread_cond_wait(&o->gate, &o->lock);
+    pthread_mutex_unlock(&o->lock);
+}
+
 DWORD SuspendThread(HANDLE h)
 {
-    /* POSIX cannot stop another thread at an arbitrary point, so suspending
-     * one only counts, for ResumeThread. A thread suspending *itself* is a
-     * different matter: it is at a known point, and it parks on the same gate
-     * CREATE_SUSPENDED uses until a ResumeThread brings the count to zero.
-     * Worker pools idle that way; returning at once turned one title's pool
-     * into a suspend/check spin of millions of calls a second. */
+    /* A thread suspending *itself* is at a known point: it parks on the same
+     * gate CREATE_SUSPENDED uses until a ResumeThread brings the count to
+     * zero. Worker pools idle that way; returning at once turned one title's
+     * pool into a suspend/check spin of millions of calls a second. Another
+     * thread is stopped through the suspend signal, above. */
     if (h == PSEUDO_CURRENT_THREAD) h = GetCurrentThread();
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD)
         return (DWORD)-1;
     pthread_mutex_lock(&o->lock);
     DWORD prev = (DWORD)o->suspend_count;
-    o->suspend_count++;
-    if (o == t_self_obj)
+    int signal_it = 0;
+    __atomic_store_n(&o->suspend_count, o->suspend_count + 1, __ATOMIC_RELEASE);
+    if (o == t_self_obj) {
         while (o->suspend_count > 0)
             pthread_cond_wait(&o->gate, &o->lock);
+    } else if (prev == 0 && s_suspend_sig && o->thread_joinable && !o->exited) {
+        __atomic_store_n(&o->suspend_ack, 0, __ATOMIC_RELEASE);
+        signal_it = pthread_kill(o->thread, s_suspend_sig) == 0;
+    }
     pthread_mutex_unlock(&o->lock);
+
+    /* On the console the caller is running, so the target is not, and it
+     * stays stopped once SuspendThread returns. Wait for the target to take
+     * the signal (bounded: a thread stuck in a host call acknowledges as soon
+     * as the handler runs, which is at once). */
+    if (signal_it) {
+        for (int i = 0; i < 4000; i++) {
+            if (__atomic_load_n(&o->suspend_ack, __ATOMIC_ACQUIRE)
+                    || __atomic_load_n(&o->exited, __ATOMIC_ACQUIRE))
+                break;
+            struct timespec ts = { 0, 25000 };
+            nanosleep(&ts, NULL);
+        }
+    }
     return prev;
 }
 
@@ -1184,8 +1347,13 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 BOOL SetThreadPriority(HANDLE h, int priority)
 {
     w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : obj_from_handle(h);
-    if (o && o->kind == K_THREAD) o->priority = priority;
-    return TRUE;   /* real RT priorities need privileges; tracked only */
+    if (o && o->kind == K_THREAD) {
+        o->priority = priority;
+#if defined(__linux__)
+        host_priority_apply(o);
+#endif
+    }
+    return TRUE;
 }
 
 int GetThreadPriority(HANDLE h)
@@ -1285,6 +1453,7 @@ DWORD SleepEx(DWORD ms, BOOL alertable)
 static void *timer_thread(void *arg)
 {
     w32_object *o = (w32_object *)arg;
+    xbox_HostThreadPlace(XBOX_THREAD_SERVICE);
     int once = (o->timer_period == 0);
 
     /* initial due time */
@@ -1541,9 +1710,13 @@ static void *mach_map_fixed(void *address, size_t size, int prot)
 void view_register(void *addr, size_t len);
 size_t view_take(const void *addr);
 
+extern int g_w32_map_exec;   /* native execution; see MapViewOfFileEx */
+
 LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD protect)
 {
     int prot  = prot_from_page(protect);
+    if (g_w32_map_exec && (prot & PROT_WRITE))
+        prot |= PROT_EXEC;      /* guest memory: code may be loaded into it */
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 
     /* MEM_COMMIT on a region already reserved by a prior VirtualAlloc:
@@ -1688,7 +1861,8 @@ VOID OutputDebugStringA(LPCSTR str)
     if (str) fputs(str, stderr);
 }
 
-VOID ExitProcess(UINT exitCode) { exit((int)exitCode); }
+void recomp_quit(int code);
+VOID ExitProcess(UINT exitCode) { recomp_quit((int)exitCode); }   /* recomp_exit_hook.h */
 
 BOOL IsDebuggerPresent(void)
 {
@@ -2039,6 +2213,11 @@ static int anon_map_fd(const char *name)
     int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (fd >= 0) shm_unlink(shm_name);
     return fd;
+#elif defined(__XSDK__)
+    /* xsdk maps anonymous memory only: no file-backed mappings. */
+    (void)name;
+    errno = ENOSYS;
+    return -1;
 #else
     return memfd_create(name ? name : "xbox_map", 0);
 #endif
@@ -2072,6 +2251,10 @@ HANDLE CreateFileMappingW(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
     return CreateFileMappingA(file, sa, protect, maxSizeHigh, maxSizeLow, NULL);
 }
 
+/* Native execution (xbeloader): guest code runs straight out of these views,
+ * so they are mapped executable as well. Set by xbox_MemoryLayoutSetNative. */
+int g_w32_map_exec = 0;
+
 LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow,
                        SIZE_T count, LPVOID baseAddr)
 {
@@ -2080,7 +2263,8 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
 
     off_t  off = ((off_t)offHigh << 32) | offLow;
     SIZE_T len = count ? count : (o->map_size - (SIZE_T)off);
-    int prot   = PROT_READ | ((access != FILE_MAP_READ) ? PROT_WRITE : 0);
+    int prot   = PROT_READ | ((access != FILE_MAP_READ) ? PROT_WRITE : 0)
+               | (g_w32_map_exec ? PROT_EXEC : 0);
     int flags  = MAP_SHARED;
     int placeholder = 0;
 
@@ -2236,6 +2420,13 @@ BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX b)
     b->ullAvailPhys     = avail;
     b->ullTotalPageFile = b->ullTotalPhys + (ULONGLONG)swap.xsu_total;
     b->ullAvailPageFile = b->ullAvailPhys + (ULONGLONG)swap.xsu_avail;
+#elif defined(__XSDK__)
+    /* The 360's 512 MB, shared with the GPU; what is free is not asked of
+     * the kernel here. Titles only use this to size caches. */
+    b->ullTotalPhys     = 512ull << 20;
+    b->ullAvailPhys     = 128ull << 20;
+    b->ullTotalPageFile = b->ullTotalPhys;
+    b->ullAvailPageFile = b->ullAvailPhys;
 #else
     struct sysinfo si;
     if (sysinfo(&si) != 0) return FALSE;
@@ -2328,7 +2519,22 @@ BOOL SystemTimeToFileTime(const SYSTEMTIME *st, LPFILETIME ft)
     tm.tm_hour = st->wHour;
     tm.tm_min  = st->wMinute;
     tm.tm_sec  = st->wSecond;
+#if defined(__XSDK__)
+    /* No timegm: days from the civil date (H. Hinnant's algorithm). */
+    time_t t;
+    {
+        int y = tm.tm_year + 1900 - (tm.tm_mon < 2);
+        int era = (y >= 0 ? y : y - 399) / 400;
+        unsigned yoe = (unsigned)(y - era * 400);
+        unsigned mp = (unsigned)((tm.tm_mon + 10) % 12);
+        unsigned doy = (153 * mp + 2) / 5 + (unsigned)tm.tm_mday - 1;
+        unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        long long days = (long long)era * 146097 + (long long)doe - 719468;
+        t = (time_t)(days * 86400 + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec);
+    }
+#else
     time_t t = timegm(&tm);
+#endif
     ULONGLONG ticks = FILETIME_EPOCH_DIFF
                     + (ULONGLONG)t * 10000000ULL
                     + (ULONGLONG)st->wMilliseconds * 10000ULL;

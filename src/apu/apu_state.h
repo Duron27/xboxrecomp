@@ -548,6 +548,12 @@ void mcpx_apu_vp_reset(MCPXAPUState *d);
 /* DSP functions (stubbed) */
 void mcpx_apu_dsp_init(MCPXAPUState *d);
 void mcpx_apu_dsp_finalize(MCPXAPUState *d);
+/* apu_dsp_engine.c: the GP/EP on a real DSP56300 core, when the build has
+ * one (CMake XBOXRECOMP_DSP) and RECOMP_APU_DSP isn't 0. */
+bool apu_dsp_engine_init(MCPXAPUState *d);
+void apu_dsp_engine_finalize(void);
+bool apu_dsp_engine_active(void);
+void apu_dsp_engine_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d);
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d);

@@ -1,3 +1,4 @@
+#include "../kernel/xbox_va.h"
 /*
  * MCPX APU DSP (GP/EP) - Stub implementation
  *
@@ -142,7 +143,7 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
 
     if (!sge || s_gp_in_reset)
         return NULL;
-    page = *(const uint32_t *)mcpx_apu_phys(sge);
+    page = xbox_le32(mcpx_apu_phys(sge));
     if (!page || (page & 0xFFF))
         return NULL;                       /* table not filled in yet */
     if (page != s_dsp_ack_auto_page) {
@@ -155,31 +156,71 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
     return (uint32_t *)(mcpx_apu_phys(page) + GP_DOORBELL_OFFSET);
 }
 
+/* The EP's alive marker. DirectSoundDoWork ends by reading one word of EP
+ * program memory (XDK DSOUND keeps the pointer in a global; Conker's is
+ * 0x004E1C60 -> 0xFE85A018, PMEM word 6) and, unless it holds 0xCCCCCC,
+ * treats the DSP as crashed and resets the whole audio unit: AC'97 channel
+ * resets, both DSPs, and a 10 ms KeStallExecutionProcessor. No CPU code
+ * writes the marker; the EP's firmware, loaded by its own boot DMA, puts it
+ * there. The stub runs no firmware, so PMEM stays zero and DirectSound reset
+ * the APU on every DoWork call -- 60 a second in Conker, half the main
+ * thread's time, and its XMV intro never got audio time to play against.
+ *
+ * Written while EPRST (EP region + 0xFFFC, plain RAM here) shows the EP
+ * running, so a title that holds it in reset sees what it wrote.
+ *
+ * ponytail: the same lie as the doorbell ack, the answer a healthy EP gives.
+ * DSP56300 emulation of the GP/EP replaces both. */
+#define EP_PMEM_ALIVE_VA 0xFE85A018u
+#define EP_RST_VA        0xFE85FFFCu
+#define EP_ALIVE_MARKER  0x00CCCCCCu
+
+static void dsp_ep_alive(MCPXAPUState *d)
+{
+    volatile uint32_t *eprst = (volatile uint32_t *)(XBOX_VA8(EP_RST_VA));
+    volatile uint32_t *mark = (volatile uint32_t *)(XBOX_VA8(EP_PMEM_ALIVE_VA));
+    const uint32_t run = 3u;                 /* EPRST and EPDSPRST */
+
+    if ((xbox_le32((const void *)eprst) & run) != run
+        || xbox_le32((const void *)mark) == EP_ALIVE_MARKER)
+        return;
+    {
+        static int shown;
+        if (!shown++)
+            fprintf(stderr, "[APU] EP running: alive marker 0x%06X written at"
+                            " 0x%08X (no EP firmware runs here)\n",
+                    EP_ALIVE_MARKER, EP_PMEM_ALIVE_VA);
+    }
+    xbox_st_le32((void *)mark, EP_ALIVE_MARKER);
+}
+
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
 {
     int i;
 
     if (s_dsp_ack_count < 0)
         dsp_ack_init();
-    if (!d->ram_ptr)
-        return;
-    if (s_dsp_ack_auto) {
+    /* No ram_ptr check: natively guest 0 is host 0, so a NULL ram_ptr is a
+     * valid base there. The APU is only created once memory is mapped. */
+    /* With the GP/EP emulated, their firmware answers both of these. */
+    if (s_dsp_ack_auto && !apu_dsp_engine_active()) {
         uint32_t *slot = dsp_ack_auto_slot(d);
-        if (slot && *slot) {
+        if (slot && *slot) {               /* zero test: byte-order free */
             static int shown;
             if (shown++ < 3)
                 fprintf(stderr, "[APU] DSP doorbell (auto): command 0x%08X"
-                                " acknowledged\n", *slot);
+                                " acknowledged\n", xbox_le32(slot));
             *slot = 0;
         }
+        dsp_ep_alive(d);
     }
     for (i = 0; i < s_dsp_ack_count; i++) {
-        uint32_t *slot = (uint32_t *)(d->ram_ptr + s_dsp_ack[i]);
+        uint32_t *slot = (uint32_t *)(XBOX_VA8(s_dsp_ack[i]));
         if (*slot) {
             static int shown[APU_DSP_ACK_MAX];
             if (shown[i]++ < 3)
                 fprintf(stderr, "[APU] DSP doorbell 0x%08X: command 0x%08X"
-                                " acknowledged\n", s_dsp_ack[i], *slot);
+                                " acknowledged\n", s_dsp_ack[i], xbox_le32(slot));
             *slot = 0;
         }
     }
@@ -208,7 +249,8 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     d->gp.realtime = false;
     d->ep.realtime = false;
 
-    fprintf(stderr, "[APU] DSP GP/EP initialized (STUBBED - passthrough mode)\n");
+    if (!apu_dsp_engine_init(d))
+        fprintf(stderr, "[APU] DSP GP/EP initialized (STUBBED - passthrough mode)\n");
 }
 
 /* Called after the frame thread is joined. Only mcpx_apu_reset_locked
@@ -216,6 +258,7 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
  * Safe to call twice. */
 void mcpx_apu_dsp_finalize(MCPXAPUState *d)
 {
+    apu_dsp_engine_finalize();
     free(d->gp.dsp);
     free(d->ep.dsp);
     d->gp.dsp = NULL;
@@ -245,6 +288,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      *
      * For stereo output, bins 0 and 1 are what we want.
      */
+
+    if (apu_dsp_engine_active()) {
+        apu_dsp_engine_frame(d, mixbins);
+        return;
+    }
 
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
 

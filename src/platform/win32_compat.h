@@ -166,6 +166,12 @@ VOID   ExitThread(DWORD exitCode);
 BOOL   GetExitCodeThread(HANDLE h, LPDWORD exitCode);
 DWORD  ResumeThread(HANDLE h);
 DWORD  SuspendThread(HANDLE h);
+/* Real suspension of other threads (see win32_compat.c): the host installs a
+ * signal whose handler calls w32_SuspendPark or w32_SuspendAck. */
+void   w32_SetSuspendSignal(int sig);
+int    w32_SuspendPending(void);
+void   w32_SuspendPark(void);
+void   w32_SuspendAck(void);
 BOOL   TerminateThread(HANDLE h, DWORD exitCode);
 DWORD  GetCurrentThreadId(void);
 HANDLE GetCurrentThread(void);

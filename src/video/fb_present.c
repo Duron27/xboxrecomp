@@ -44,7 +44,7 @@
 #include "pvideo_scanout.h"
 #include "../nv2a/nv2a_mmio_hook.h"
 
-extern ptrdiff_t xbox_GetMemoryOffset(void);
+#include "../kernel/xbox_va.h"
 
 static volatile LONG s_fb_running;
 static uint32_t      s_fb_va, s_fb_pitch, s_fb_width = 640, s_fb_height = 480;
@@ -101,8 +101,7 @@ static void fb_overlay(void)
 
         if (!(regs[NV_PVIDEO_BUFFER / 4] & (1u << (bank * 4u)))) continue;
         if (!bytes || physical + bytes > 0x04000000u) continue;
-        va = (uintptr_t)(0x80000000u + (uint32_t)physical) +
-             (uintptr_t)xbox_GetMemoryOffset();
+        va = (uintptr_t)XBOX_VA8(0x80000000u + (uint32_t)physical);
         if (!VirtualQuery((const void *)va, &mapping, sizeof(mapping)) ||
             mapping.State != MEM_COMMIT ||
             (mapping.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
@@ -175,7 +174,7 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
         }
     }
     bpp = pitch / s_fb_width;
-    src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
+    src = (const uint8_t *)(uintptr_t)XBOX_VA8(fb_va);
     for (y = 0; y < s_fb_height; y++) {
         const uint8_t *row = src + (size_t)y * pitch * (bpp == 8 ? s_fb_aa_sy : 1);
         uint32_t *dst = s_present[next] + (size_t)y * s_fb_width;
@@ -583,7 +582,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             /* No flip yet, or pinned with RECOMP_FB_VA: read guest memory as
              * before, which is also what a title that never flips needs. */
             const uint8_t *src =
-                (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+                (const uint8_t *)(uintptr_t)XBOX_VA8(s_fb_va);
             fb_convert(src, s_fb_pitch / s_fb_width);
             if (!fb_pinned)
                 fb_overlay();
@@ -605,6 +604,27 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             static int frames;
             int period = every ? atoi(every) : 0;
             frames++;
+            {
+                /* RECOMP_FB_DUMP_FLAG=<path>: while that file exists, dump the
+                 * shown frame to <path>.bmp and delete the flag -- one frame
+                 * on demand, for comparing a live session with a reference. */
+                static const char *flag;
+                static int flag_init;
+                if (!flag_init) {
+                    flag = getenv("RECOMP_FB_DUMP_FLAG");
+                    flag_init = 1;
+                }
+                if (flag && (frames & 7) == 0) {
+                    FILE *f = fopen(flag, "rb");
+                    if (f) {
+                        char out[1024];
+                        fclose(f);
+                        remove(flag);
+                        snprintf(out, sizeof out, "%s.bmp", flag);
+                        xbox_FramebufferDumpBmp(out);
+                    }
+                }
+            }
             if (dump && period > 0) {
                 if (frames % period == 0)
                     xbox_FramebufferDumpBmp(dump);

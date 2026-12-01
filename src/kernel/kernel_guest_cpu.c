@@ -324,6 +324,11 @@ static int ordinal_may_block(uint32_t ordinal)
     }
 }
 
+int xbox_KernelOrdinalMayBlock(uint32_t ordinal)
+{
+    return ordinal_may_block(ordinal);
+}
+
 /* ── The entry points (kernel.h) ─────────────────────────── */
 
 void xbox_GuestCpuJoin(void)

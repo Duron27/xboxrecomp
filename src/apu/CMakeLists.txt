@@ -2,13 +2,16 @@
 # Extracted from xemu (https://github.com/xemu-project/xemu)
 #
 # Voice Processor (VP): ADPCM/PCM decode, sample mixing, envelopes, filters
-# Global Processor (GP): Stub - effects bypass
-# Encode Processor (EP): Stub - direct mixbin passthrough
+# Global Processor (GP) and Encode Processor (EP): DSP56300s, emulated when
+# XBOXRECOMP_DSP names an engine (apu_dsp_core.h); otherwise a passthrough
+# mixdown of the VP's bins.
 
 add_library(xbox_apu STATIC
     apu_core.c
     apu_vp.c
     apu_dsp.c
+    apu_dsp_engine.c
+    apu_dsp_jit.c
     apu_mmio_hook.c
     apu_xaudio2.c
     apu_sdl2.c
@@ -48,3 +51,31 @@ else()
     find_package(SDL2 REQUIRED)
     target_link_libraries(xbox_apu PRIVATE platform SDL2::SDL2 m)
 endif()
+
+# ── DSP56300 engine for the GP/EP ──────────────────────────────────────────
+#   jit   xemu's dsp56300 library (MIT): a prebuilt static library per host,
+#         third_party/dsp56300/dsp56300-<ver>-<triple>/. x86-64 Linux now.
+#   none  passthrough mixdown (and the DirectSound handshake stand-ins).
+# The 360 (big-endian PowerPC, xsdk) has no Cranelift backend, so it builds
+# with none until it has an engine of its own behind apu_dsp_core.h.
+set(_xbr_dsp_default none)
+set(_xbr_dsp_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/dsp56300/dsp56300-0.1.3-x86_64-unknown-linux-gnu")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"
+   AND EXISTS "${_xbr_dsp_dir}/lib/libdsp56300_emu_ffi.a")
+    set(_xbr_dsp_default jit)
+endif()
+set(XBOXRECOMP_DSP "${_xbr_dsp_default}" CACHE STRING "GP/EP DSP56300 engine: jit or none")
+set_property(CACHE XBOXRECOMP_DSP PROPERTY STRINGS jit none)
+set(XBOXRECOMP_DSP56300_DIR "${_xbr_dsp_dir}" CACHE PATH "Prebuilt dsp56300 (include/, lib/)")
+
+if(XBOXRECOMP_DSP STREQUAL "jit")
+    if(NOT EXISTS "${XBOXRECOMP_DSP56300_DIR}/lib/libdsp56300_emu_ffi.a")
+        message(FATAL_ERROR "XBOXRECOMP_DSP=jit needs ${XBOXRECOMP_DSP56300_DIR}/lib/libdsp56300_emu_ffi.a "
+            "(github.com/xemu-project/dsp56300 releases, v0.1.3), or XBOXRECOMP_DSP=none")
+    endif()
+    target_compile_definitions(xbox_apu PRIVATE XBOXRECOMP_DSP_JIT)
+    target_include_directories(xbox_apu PRIVATE "${XBOXRECOMP_DSP56300_DIR}/include")
+    target_link_libraries(xbox_apu PRIVATE "${XBOXRECOMP_DSP56300_DIR}/lib/libdsp56300_emu_ffi.a"
+        pthread dl m)
+endif()
+message(STATUS "xbox_apu: GP/EP DSP engine = ${XBOXRECOMP_DSP}")

@@ -89,6 +89,8 @@ extern "C" {
 void xbox_InputKeySet(int vk, int down);
 /* Release every key (focus lost). */
 void xbox_InputKeysClear(void);
+/* Mouse motion in counts, from the window's thread: the right stick. */
+void xbox_InputMouseMove(int dx, int dy);
 
 /* For the Win32 window (fb_present.c), here so every host tests them.
  *

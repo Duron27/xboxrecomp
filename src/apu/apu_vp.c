@@ -156,9 +156,14 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
     volatile LONG *p = (volatile LONG *)mcpx_apu_phys(voice + offset);
     LONG old, upd;
 
+    /* The voice word is little-endian guest memory: compute in host order,
+     * compare-exchange the raw word. */
     do {
+        uint32_t h;
         old = *p;
-        upd = (LONG)(((uint32_t)old & ~mask) | ((val << ctz32(mask)) & mask));
+        h = (uint32_t)XBOX_LE32((uint32_t)old);
+        h = (h & ~mask) | ((val << ctz32(mask)) & mask);
+        upd = (LONG)XBOX_LE32(h);
     } while (InterlockedCompareExchange(p, upd, old) != old);
 }
 
@@ -1275,8 +1280,9 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                          word_index < (9 * samples_per_block); word_index++) {
                         hwaddr addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR],
                                                    0xFFFFFFFF, linear_addr);
-                        adpcm_block[word_index] =
-                            ldl_le_phys(address_space_memory, addr);
+                        /* Kept in guest byte order: decoded as bytes. */
+                        adpcm_block[word_index] = (uint32_t)XBOX_LE32(
+                            ldl_le_phys(address_space_memory, addr));
                         linear_addr += 4;
                     }
                 }

@@ -43,7 +43,12 @@ typedef struct {
     const char* prefix;     /* Xbox path prefix (backslash form)         */
     int         to_save;    /* 1 = under save_dir, 0 = under game_dir,
                                2 = under the user-data root (save_dir, or
-                               RECOMP_SAVE_DIR when set)                  */
+                               RECOMP_SAVE_DIR when set),
+                               3 = a virtual HDD partition read through to
+                                   the game dir (HDD_UNDERLAY),
+                               4 = a virtual HDD partition alone (HDD_ONLY);
+                               for 3 and 4 the sub-directory is under the
+                               HDD root                                  */
     const char* sub_win;    /* sub-directory, Win32 backslash form       */
     const char* sub_posix;  /* sub-directory, POSIX slash form           */
 } path_rule;
@@ -79,7 +84,23 @@ static const path_rule s_rules[] = {
      * everything through z:\, see resolve_symlink), and those live in the
      * game dir. So only the directories a title writes move, one rule each. */
     { "\\Device\\Harddisk0\\Partition1\\CACHE", 2, "\\TitleCache","/TitleCache" },
-    { "\\Device\\Harddisk0\\Partition1\\",    0, NULL,         NULL          },
+    /* The rest of E: is the virtual hard disk (<HDD root>/E): what a title
+     * or a dashboard installs, downloads and writes there persists, as on a
+     * console, and never lands in the game files. Read through to the game
+     * dir for a file the HDD lacks, so a title that loads its own assets
+     * through Partition1 (Wreckless links \??\Z: to Partition1\, see
+     * resolve_symlink) still finds them. */
+    { "\\Device\\Harddisk0\\Partition1\\",    3, "\\HDD0\\E",  "/E"          },
+    { "E:\\",                                 3, "\\HDD0\\E",  "/E"          },
+    { "\\??\\E:\\",                           3, "\\HDD0\\E",  "/E"          },
+    /* F: and G:, the extra partitions of a modded console's larger disk
+     * (Partition6 and 7): HDD only, nothing of the game shows through. */
+    { "\\Device\\Harddisk0\\Partition6\\",    4, "\\HDD0\\F",  "/F"          },
+    { "\\Device\\Harddisk0\\Partition7\\",    4, "\\HDD0\\G",  "/G"          },
+    { "F:\\",                                 4, "\\HDD0\\F",  "/F"          },
+    { "\\??\\F:\\",                           4, "\\HDD0\\F",  "/F"          },
+    { "G:\\",                                 4, "\\HDD0\\G",  "/G"          },
+    { "\\??\\G:\\",                           4, "\\HDD0\\G",  "/G"          },
     /* The bare device, for a title that opens the volume itself. */
     { "\\Device\\CdRom0",                     0, NULL,         NULL          },
     /* The rest of the disk. Partition 0 is the whole raw device, 2 holds
@@ -96,9 +117,9 @@ static const path_rule s_rules[] = {
      * ordinary asset read and belongs in the game dir -- the same place Y:
      * already goes. Only the bare device keeps the system-data image, which
      * is why this rule carries the trailing separator and is listed first. */
-    { "\\Device\\Harddisk0\\Partition2\\",    0, NULL,         NULL          },
-    { "C:\\",                                 0, NULL,         NULL          },
-    { "\\??\\C:\\",                           0, NULL,         NULL          },
+    { "\\Device\\Harddisk0\\Partition2\\",    3, "\\HDD0\\C",  "/C"          },
+    { "C:\\",                                 3, "\\HDD0\\C",  "/C"          },
+    { "\\??\\C:\\",                           3, "\\HDD0\\C",  "/C"          },
     { "\\Device\\Harddisk0\\Partition2",     1, "\\SystemData", "/SystemData" },
     { "\\Device\\Harddisk0\\Partition3",     1, "\\Cache",   "/Cache"      },
     { "\\Device\\Harddisk0\\Partition4",     1, "\\Cache",   "/Cache"      },
@@ -170,7 +191,7 @@ static int s_user_in_game[2];
  */
 static int resolve_symlink(const char* xbox_path, char* out, size_t out_size)
 {
-    char        link[8];
+    char        link[40];
     const char* rest;
     const char* target;
     size_t      tlen, rlen;
@@ -179,19 +200,31 @@ static int resolve_symlink(const char* xbox_path, char* out, size_t out_size)
     if (!xbox_path || !out || out_size == 0)
         return 0;
 
-    if (match_prefix(xbox_path, "\\??\\") && xbox_path[4] && xbox_path[5] == ':')
-        xbox_path += 4;
-    if (!xbox_path[0] || xbox_path[1] != ':')
-        return 0;
-    rest = xbox_path + 2;
-
-    link[0] = '\\';
-    link[1] = '?';
-    link[2] = '?';
-    link[3] = '\\';
-    link[4] = (char)toupper((unsigned char)xbox_path[0]);
-    link[5] = ':';
-    link[6] = '\0';
+    /* "NAME:\rest" or "\??\NAME:\rest". NAME is usually one letter, but
+     * a title may mount under any name: dashboards and homebrew link
+     * \??\HDD0-E: and the like to each partition and open paths through
+     * them. The table is keyed on the "\??\NAME:" form the kernel registers,
+     * which titles write in capitals; it is matched upper-cased. */
+    {
+        const char *name = xbox_path, *colon;
+        size_t nlen, k;
+        if (match_prefix(name, "\\??\\"))
+            name += 4;
+        colon = name;
+        while (*colon && *colon != ':' && *colon != '\\' && *colon != '/')
+            colon++;
+        nlen = (size_t)(colon - name);
+        if (*colon != ':' || nlen == 0 || nlen > sizeof link - 6)
+            return 0;
+        if (name == xbox_path && nlen > 1 && xbox_path[0] == '\\')
+            return 0;
+        rest = colon + 1;
+        memcpy(link, "\\??\\", 4);
+        for (k = 0; k < nlen; k++)
+            link[4 + k] = (char)toupper((unsigned char)name[k]);
+        link[4 + nlen] = ':';
+        link[5 + nlen] = '\0';
+    }
 
     target = xbox_LookupSymbolicLink(link);
     if (!target || !target[0])
@@ -293,7 +326,8 @@ static void xbox_build_partition_table(unsigned char sector[512])
 /*
  * A partition device, as opposed to a path on one.
  *
- * Matches "\Device\Harddisk0\PartitionN" with nothing below it, which is how
+ * Matches "\Device\Harddisk0\PartitionN" with nothing below it (not even a
+ * trailing separator, which names the volume's root directory), which is how
  * a device is opened, and returns the digit N ('0'-'9'); 0 otherwise. Anything
  * with a path under it -- Partition1\TDATA and the like -- is an ordinary
  * filesystem access and falls through to the rules table, which puts it in a
@@ -317,9 +351,11 @@ static int xbox_partition_device_digit(const char *xbox_path)
         return 0;
 
     rest = xbox_path + len + 1;
-    /* Nothing below it, allowing for a single trailing separator. */
-    if (*rest == '\\' || *rest == '/')
-        rest++;
+    /* Nothing below it -- and no trailing separator either. As on NT,
+     * "PartitionN" is the device but "PartitionN\" is the root directory of
+     * the volume on it. The dashboard's FindFirstFile("y:\*.xtf") opens
+     * "\Device\Harddisk0\Partition2\" to list its fonts; taken as the
+     * device, that listed an empty partition image and the UI had no text. */
     return *rest == '\0' ? digit : 0;
 }
 
@@ -609,8 +645,9 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         if (skip) {
             remainder = xbox_path + skip;
             base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
+                      : s_rules[i].to_save == 3 ? s_game_dir     /* virtual HDD: POSIX only so far */
                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
-            sub_dir   = s_rules[i].sub_win;
+            sub_dir   = s_rules[i].to_save == 3 ? NULL : s_rules[i].sub_win;
             goto translate;
         }
     }
@@ -663,6 +700,15 @@ translate:
 }
 
 /* ======================================================================== */
+int xbox_path_device_for_host(const char *host, char *out, size_t n)
+{
+    const char *base = host ? strrchr(host, '\\') : NULL;
+    if (!host || !out || n < 2) return 0;
+    if (!base) base = strrchr(host, '/');
+    base = base ? base + 1 : host;
+    return snprintf(out, n, "\\Device\\CdRom0\\%s", base) < (int)n;
+}
+
 #else /* !_WIN32  -- POSIX / Linux */
 /* ======================================================================== */
 
@@ -678,6 +724,7 @@ translate:
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
 static char s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
+static char s_hdd_dir[MAX_PATH];    /* the virtual hard disk: <save>/HDD0 or RECOMP_HDD_DIR */
 static BOOL s_initialized = FALSE;
 
 /* Strip a single trailing '/' (but never the root '/'). */
@@ -775,6 +822,13 @@ static void fold_case(char *path, size_t keep)
         if (!(exact || folded) || !end)
             return;
         comp = end + 1;
+        /* An empty component (a doubled separator) is not a name nothing
+         * matches. Stopping there left everything after it spelled as the
+         * title asked: Z: linked to \Device\Harddisk0\Partition5 translates
+         * to Cache//..., and Morrowind's FILE_OPEN_IF of morrowind.esm.map
+         * created an empty twin beside Morrowind.esm.map and read it. */
+        while (*comp == '/')
+            comp++;
     }
 }
 void xbox_path_init(const char* game_dir, const char* save_dir)
@@ -883,9 +937,137 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
         }
     }
 
+    /* The virtual hard disk: one folder per partition, C (system), E (apps,
+     * downloads, everything a dashboard installs), F and G (a modded disk's
+     * extra space). Folders and not an image: files map one to one, so no
+     * single host file outgrows FAT32's (or the 360's FATX's) 4 GB -- an Xbox
+     * file cannot exceed that either -- and the disk takes only the space its
+     * files do. Shared by every title, as a console's disk is. */
+    {
+        static const char *parts[] = { "C", "E", "F", "G" };
+        const char *ov = getenv("RECOMP_HDD_DIR");
+        char path[MAX_PATH];
+        if (ov && ov[0])
+            snprintf(s_hdd_dir, sizeof(s_hdd_dir), "%s", ov);
+        else
+            snprintf(s_hdd_dir, sizeof(s_hdd_dir), "%s/HDD0", s_save_dir);
+        strip_trailing_slash(s_hdd_dir);
+        for (int i = 0; i < 4; i++) {
+            snprintf(path, sizeof(path), "%s/%s", s_hdd_dir, parts[i]);
+            mkdir_p(path);
+        }
+    }
+
     s_initialized = TRUE;
-    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s, user data=%s",
-             s_game_dir, s_save_dir, s_user_dir);
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s, user data=%s, hdd=%s",
+             s_game_dir, s_save_dir, s_user_dir, s_hdd_dir);
+}
+
+/* The device path a console would report for the host file `host` -- what
+ * XeImageFileName says about the running XBE. A file on the virtual hard
+ * disk names its partition (<hdd>/E/Apps/x/default.xbe is
+ * \Device\Harddisk0\Partition1\Apps\x\default.xbe); anything else is
+ * the disc. Titles parse it: XBMC strips "\Device\Harddisk0\Partition1\"
+ * (29 characters) to find its home, and the disc form, 26 characters long,
+ * gave it a length of -3 that cleared memory until it faulted. */
+int xbox_path_device_for_host(const char *host, char *out, size_t n)
+{
+    static const struct { const char *dir; const char *dev; } parts[] = {
+        { "C", "\\Device\\Harddisk0\\Partition2\\" },
+        { "E", "\\Device\\Harddisk0\\Partition1\\" },
+        { "F", "\\Device\\Harddisk0\\Partition6\\" },
+        { "G", "\\Device\\Harddisk0\\Partition7\\" },
+    };
+    char real_file[MAX_PATH], real_hdd[MAX_PATH];
+    const char *base;
+
+    if (!host || !out || n < 2)
+        return 0;
+    base = strrchr(host, '/');
+    base = base ? base + 1 : host;
+    if (s_hdd_dir[0] && realpath(host, real_file) && realpath(s_hdd_dir, real_hdd)) {
+        size_t hl = strlen(real_hdd);
+        for (int i = 0; i < 4; i++) {
+            size_t dl = strlen(parts[i].dir);
+            if (!strncmp(real_file, real_hdd, hl) && real_file[hl] == '/'
+                && !strncmp(real_file + hl + 1, parts[i].dir, dl)
+                && real_file[hl + 1 + dl] == '/') {
+                const char *rest = real_file + hl + 1 + dl + 1;
+                size_t k = (size_t)snprintf(out, n, "%s", parts[i].dev);
+                for (; *rest && k + 1 < n; rest++)
+                    out[k++] = *rest == '/' ? '\\' : *rest;
+                out[k < n ? k : n - 1] = 0;
+                return *rest == 0;
+            }
+        }
+    }
+    return snprintf(out, n, "\\Device\\CdRom0\\%s", base) < (int)n;
+}
+
+static void remember_host_path_posix(const char *host)
+{
+    size_t k;
+    for (k = 0; k + 1 < MAX_PATH && host[k]; k++)
+        s_last_host_path_shared[k] = (wchar_t)(unsigned char)host[k];
+    s_last_host_path_shared[k] = 0;
+}
+
+/* "<base>/<rest>" with Xbox separators made POSIX, doubled and trailing
+ * ones dropped, and the case folded to what is on disk. */
+static void join_folded(char *out, size_t n, const char *base, const char *rest)
+{
+    char *r, *w;
+    size_t blen = strlen(base);
+    snprintf(out, n, "%s/%s", base, rest);
+    for (r = out + blen; *r; r++)
+        if (*r == '\\') *r = '/';
+    for (r = w = out + blen; *r; r++)
+        if (!(*r == '/' && w[-1] == '/'))
+            *w++ = *r;
+    *w = '\0';
+    while (w - out > (ptrdiff_t)blen + 1 && w[-1] == '/')
+        *--w = '\0';
+    if (w - out == (ptrdiff_t)blen + 1 && w[-1] == '/')
+        *--w = '\0';
+    fold_case(out, blen);
+}
+
+/* A path on a virtual HDD partition (rules 3 and 4). The HDD copy wins when
+ * there is one. Under rule 3 a path the HDD lacks and the game dir has is
+ * read from the game dir; anything else -- a file about to be created --
+ * goes to the HDD, with the parent folders the game dir has made there
+ * first, so a title writing next to its assets writes to the disk, not into
+ * the game files. */
+static BOOL hdd_translate(const char *xbox_path, const char *rest, const path_rule *r,
+                          char *out, DWORD n)
+{
+    char root[MAX_PATH], game[MAX_PATH];
+    struct stat st;
+
+    snprintf(root, sizeof root, "%s%s", s_hdd_dir, r->sub_posix);
+    join_folded(out, n, root, rest);
+    if (r->to_save == 3 && lstat(out, &st) != 0) {
+        join_folded(game, sizeof game, s_game_dir, rest);
+        if (lstat(game, &st) == 0) {
+            snprintf(out, n, "%s", game);
+        } else {
+            char *slash = strrchr(game, '/');
+            if (slash && slash > game + strlen(s_game_dir)) {
+                *slash = '\0';
+                if (stat(game, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    char parent[MAX_PATH];
+                    snprintf(parent, sizeof parent, "%s", out);
+                    if ((slash = strrchr(parent, '/')) != NULL) {
+                        *slash = '\0';
+                        mkdir_p(parent);
+                    }
+                }
+            }
+        }
+    }
+    XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, out);
+    remember_host_path_posix(out);
+    return TRUE;
 }
 
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
@@ -922,6 +1104,9 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         skip = rule_match(xbox_path, &s_rules[i]);
         if (skip) {
             remainder = xbox_path + skip;
+            if (s_rules[i].to_save >= 3)
+                return hdd_translate(xbox_path, xbox_path + skip, &s_rules[i],
+                                     host_path_buf, buf_size);
             base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
                       : s_rules[i].to_save     ? s_save_dir : s_game_dir;
             sub_dir   = s_rules[i].sub_posix;
@@ -961,6 +1146,15 @@ translate:
             size_t n = strlen(host_path_buf);
             while (n > 1 && host_path_buf[n - 1] == '/')
                 host_path_buf[--n] = '\0';
+        }
+        {
+            /* One separator between components (a rule without a trailing
+             * one meets a remainder with a leading one). */
+            char *r = host_path_buf + strlen(base_dir), *w = r;
+            for (; *r; r++)
+                if (!(*r == '/' && w > host_path_buf && w[-1] == '/'))
+                    *w++ = *r;
+            *w = '\0';
         }
         fold_case(host_path_buf, strlen(base_dir));
 

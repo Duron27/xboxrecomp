@@ -22,6 +22,17 @@ void recomp_exit_hook_set(recomp_exit_hook_fn fn);
 /* Calls the hook, if one is set, with why ("window"). */
 void recomp_exit_hook_run(const char *why);
 
+/* Ends the run while other threads may still be inside the GPU driver
+ * (a window closed, the host said quit, the title went back to the
+ * dashboard). exit() would run the driver's own teardown under those
+ * threads -- the NVIDIA driver faults in vk_present_sync -- so this flushes
+ * stdio and runs only our handlers (registered with recomp_at_exit) through
+ * quick_exit. */
+void recomp_quit(int code);
+
+/* atexit + at_quick_exit: runs on a normal exit and on recomp_quit. */
+int recomp_at_exit(void (*fn)(void));
+
 #ifdef __cplusplus
 }
 #endif

@@ -5,6 +5,8 @@
 #include "recomp_exit_hook.h"
 
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* Set by whichever thread notes the first miss, read by the window thread:
  * an aligned pointer store, so the reader sees the old or the new hook. */
@@ -20,4 +22,23 @@ void recomp_exit_hook_run(const char *why)
     recomp_exit_hook_fn fn = s_hook;
     if (fn != NULL)
         fn(why);
+}
+
+int recomp_at_exit(void (*fn)(void))
+{
+    int r = atexit(fn);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    at_quick_exit(fn);
+#endif
+    return r;
+}
+
+void recomp_quit(int code)
+{
+    fflush(NULL);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    quick_exit(code);
+#else
+    exit(code);
+#endif
 }

@@ -19,8 +19,10 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "../kernel/guest_vmem.h"
 #include "apu_state.h"
 #include "apu.h"
+#include "../kernel/xbox_va.h"
 #include "apu_xaudio2.h"
 #include "apu_wav.h"
 #include "fpconv.h"
@@ -92,13 +94,23 @@ static inline uint32_t apu_mapped_ram(void)
 uint8_t *mcpx_apu_phys(uint64_t addr)
 {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
+    /* A buffer from NtAllocateVirtualMemory in the extended range: its
+     * "physical" address is its own (MmGetPhysicalAddress passes it on).
+     * Masked to 28 bits it named a RAM page instead -- Conker's voice-chat
+     * streams, silent buffers at 0x74xxxxxx, played its code as full-scale
+     * noise on the left speaker. */
+    {
+        uint8_t *h = (uint8_t *)guest_vmem_host_ptr((uint32_t)addr);
+        if (h)
+            return h;
+    }
     uint32_t alias = xbox_PhysRamAlias();
     /* A heap page's name: its alias in the first RAM mirror
      * (xbox_PhysRamName), so it is RAM whatever the window holds at the same
      * offset. Before the 64 MB case, which would read a 128 MB map's alias as
      * plain RAM. */
     if (alias && a >= alias && a - alias < (64u << 20))
-        return g_apu_ram_ptr + (a - alias);
+        return XBOX_VA8((a - alias));
     /* RAM above the window's 64 MB. On a 128 MB layout (a devkit) most of
      * the heap sits above 0x04000000, and so do the sound buffers a title
      * malloc()s and hands to DirectSound as plain pointers, which
@@ -110,8 +122,8 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * only above that does the address wrap. */
     if (a >= (64u << 20)) {
         if (a < apu_mapped_ram())
-            return g_apu_ram_ptr + a;
-        return g_apu_ram_ptr + (a & 0x03FFFFFFu);
+            return XBOX_VA8(a);
+        return XBOX_VA8((a & 0x03FFFFFFu));
     }
     /* A heap page the title named through MmGetPhysicalAddress is RAM, even
      * where the contiguous allocator has handed out the same number as a
@@ -121,7 +133,7 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * noise) and the stream played zeros. Only heap pages are recorded, so
      * the voice-array case below still holds for the image. */
     if (xbox_PhysRamNamedAt(a))
-        return g_apu_ram_ptr + a;
+        return XBOX_VA8(a);
     /* A page the contiguous allocator handed out is the window, even where
      * it overlaps the image's physical range: an image whose BSS runs past
      * 48 MB can have DirectSound's voice array at a window address inside
@@ -130,12 +142,12 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * the image first: a USB driver can read its descriptors into .data on a
      * page the boot has also allocated as contiguous memory.) */
     if (xbox_ContiguousPageMap()[a >> 12])
-        return g_apu_ram_ptr + 0x80000000u + a;
+        return XBOX_VA8(0x80000000u + a);
     if (a >= g_xbox_image_lo && a < g_xbox_image_hi)
-        return g_apu_ram_ptr + a;
+        return XBOX_VA8(a);
     if (a < xbox_ContiguousAllocatedBytes())
-        return g_apu_ram_ptr + 0x80000000u + a;
-    return g_apu_ram_ptr + (a & 0x03FFFFFFu);
+        return XBOX_VA8(0x80000000u + a);
+    return XBOX_VA8((a & 0x03FFFFFFu));
 }
 
 /* Which of the cases above resolved an address, for the RECOMP_APU_TRACE
@@ -150,6 +162,8 @@ const char *mcpx_apu_phys_class(uint64_t addr)
 {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
     uint32_t alias = xbox_PhysRamAlias();
+    if (guest_vmem_host_ptr((uint32_t)addr))
+        return "vma";
     if (alias && a >= alias && a - alias < (64u << 20))
         return "named";
     if (a >= (64u << 20))
@@ -268,14 +282,14 @@ static int apu_call_isr(void)
     kint = xbox_GetConnectedInterrupt(APU_VECTOR);
     if (!kint)
         return -1;
-    routine = *(uint32_t *)(g_apu_ram_ptr + kint + 0);
-    context = *(uint32_t *)(g_apu_ram_ptr + kint + 4);
+    routine = xbox_rd32((kint) + 0);
+    context = xbox_rd32((kint) + 4);
     fn = routine ? recomp_lookup(routine) : NULL;
     if (!fn)
         return -1;
-    g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = context;
-    g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = kint;
-    g_esp -= 4; *(uint32_t *)(g_apu_ram_ptr + g_esp) = 0xDEADBEEFu;
+    g_esp -= 4; xbox_wr32(g_esp, context);
+    g_esp -= 4; xbox_wr32(g_esp, kint);
+    g_esp -= 4; xbox_wr32(g_esp, 0xDEADBEEFu);
     { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
     {
         static unsigned n;
@@ -314,7 +328,7 @@ static void apu_deliver_irq(MCPXAPUState *d)
     kint = xbox_GetConnectedInterrupt(APU_VECTOR);
     if (!kint)
         return;
-    routine = *(uint32_t *)(g_apu_ram_ptr + kint + 0);
+    routine = xbox_rd32((kint) + 0);
     if (!routine || !recomp_lookup(routine))
         return;
     if (!tib_ready) {

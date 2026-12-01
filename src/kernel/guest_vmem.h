@@ -37,6 +37,13 @@ void guest_vmem_shutdown(void);
 /* True once guest_vmem_init has succeeded. */
 int guest_vmem_active(void);
 
+/* Where a committed page of the extended range lives on the host, or NULL
+ * when `va` is not one. A title's NtAllocateVirtualMemory buffers land up
+ * here (0x74000000 and above), and MmGetPhysicalAddress hands their address
+ * on unchanged: a device told to read one (the APU, for a voice's stream
+ * segment) must read it here, not fold it into RAM. */
+void *guest_vmem_host_ptr(uint32_t va);
+
 /* Each returns 0 when the request is not the tracker's (it is not live, or the
  * address is below the mirrors' start), in which case the caller carries on
  * with its own path. Otherwise they return 1 with *status set. */

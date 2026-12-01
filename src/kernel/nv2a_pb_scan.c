@@ -26,7 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern ptrdiff_t xbox_GetMemoryOffset(void);
+#include "xbox_va.h"
+#include "nv2a_backend.h"
+#include "platform/host_time.h"
 
 #define PB_MAX_METHODS 4096
 
@@ -218,6 +220,12 @@ static struct { uint32_t at, w, to; } s_flow[PB_HIST];
 static unsigned s_flow_n;
 static void pb_flow(uint32_t at, uint32_t w, uint32_t to)
 {
+    static int log = -1, n;
+    if (log < 0) log = getenv("RECOMP_PB_FLOW_LOG") != NULL;
+    if (log && n < 300) {
+        n++;
+        fprintf(stderr, "  [PBFLOW] at 0x%08X word 0x%08X -> 0x%08X\n", at, w, to);
+    }
     s_flow[s_flow_n % PB_HIST].at = at;
     s_flow[s_flow_n % PB_HIST].w = w;
     s_flow[s_flow_n % PB_HIST].to = to;
@@ -271,6 +279,18 @@ static int      s_pend_noninc;
 extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 #define NV2A_USER_DMA_GET 0x800044u
 static uint32_t s_pub = 0xFFFFFFFFu;
+static uint32_t s_walk_put_raw;      /* DMA_PUT as the last walk ended on it */
+#define NV2A_USER_DMA_PUT 0x800040u
+
+/* Where the last walk stopped (DMA_PUT as the register held it) and the GET
+ * it last published. The ack thread advances GET from that value only, so a
+ * GET the title wrote meanwhile is never overwritten. */
+uint32_t nv2a_pb_walk_state(uint32_t *published_get)
+{
+    if (published_get)
+        *published_get = s_pub;
+    return s_walk_put_raw;
+}
 
 /* The title moved GET itself: XDK D3D resets the ring by writing DMA_PUT and
  * DMA_GET together (CDevice::KickOff's restart path). Walking on from the old
@@ -292,7 +312,7 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 {
     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
-        uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
+        uint32_t param = xbox_rd32((0x80000000u | s_get));
 
         note(s_pend_subch, m);
         /* Same walk, two consumers: the survey counts, the executor
@@ -307,11 +327,21 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
     }
 }
 
+static void pb_scan(uint32_t put_phys);
 void nv2a_pb_scan(uint32_t put_phys)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint64_t t = nv2a_prof_on() ? xbox_HostNowNs() : 0;
+    pb_scan(put_phys);
+    if (t) g_nv2a_prof[NV2A_PROF_WALK] += xbox_HostNowNs() - t;
+}
+
+static void pb_scan(uint32_t put_phys)
+{
+    const uint8_t *mem = XBOX_VA8(0);   /* only passed on; addresses go through XBOX_VA8 */
     uint32_t put = put_phys & PB_PHYS_MASK;
     volatile uint32_t *get_reg = NULL;
+
+    s_walk_put_raw = put_phys;
     uint32_t words = 0, jumps = 0, unknown = 0;
 
     if (!pb_walk_enabled())
@@ -330,9 +360,14 @@ void nv2a_pb_scan(uint32_t put_phys)
         uint32_t w;
 
         if (get_reg) {
-            uint32_t g = *get_reg;
+            uint32_t g = xbox_le32((const void *)get_reg);
 
             if (g != s_pub) {                 /* the title moved GET mid-walk */
+                /* A ring reset writes GET and then PUT: the PUT this walk was
+                 * heading for belongs to the old ring, so walking on to it
+                 * would read everything in between as commands. */
+                s_walk_put_raw = xbox_le32((const void *)xbox_Nv2aRegPtr(NV2A_USER_DMA_PUT));
+                put = s_walk_put_raw & PB_PHYS_MASK;
                 pb_flow(s_get, 0xFFFFFFFFu, g & PB_PHYS_MASK);
                 s_get = g & PB_PHYS_MASK;
                 s_in_call = 0;
@@ -340,7 +375,7 @@ void nv2a_pb_scan(uint32_t put_phys)
                 s_pub = s_get;
                 continue;
             }
-            *get_reg = s_get;
+            xbox_st_le32((void *)get_reg, s_get);
             s_pub = s_get;
         }
         at = s_get;
@@ -353,7 +388,7 @@ void nv2a_pb_scan(uint32_t put_phys)
             s_get = put, s_pend_left = 0;
             break;
         }
-        w = *(const uint32_t *)(mem + (0x80000000u | s_get));
+        w = xbox_rd32((0x80000000u | s_get));
         s_hist[s_hist_n % PB_HIST].at = at;
         s_hist[s_hist_n % PB_HIST].w = w;
         s_hist_n++;
@@ -430,7 +465,7 @@ void nv2a_pb_scan(uint32_t put_phys)
     }
 
     if (get_reg) {                            /* what the poll thread writes too */
-        *get_reg = s_get;
+        xbox_st_le32((void *)get_reg, s_get);
         s_pub = s_get;
     }
     s_tot_words += words;
@@ -481,11 +516,15 @@ int nv2a_pb_scan_in_call(void) { return s_in_call; }
 static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                                 uint32_t *jumps, uint32_t *unknown)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     uint32_t words = 0;
 
-    while (va < end_va && words < 0x100000u) {
-        uint32_t w = *(const uint32_t *)(mem + va);
+    /* Every address here came from the pushbuffer, and a stale JUMP or CALL
+     * target (a ring the title has since moved on from) can point past RAM:
+     * the window is PB_RAM_BYTES long and nothing above it is mapped. */
+    if (end_va > 0x80000000u + PB_RAM_BYTES)
+        end_va = 0x80000000u + PB_RAM_BYTES;
+    while (va >= 0x80000000u && va < end_va && words < 0x100000u) {
+        uint32_t w = xbox_rd32(va);
         va += 4;
         words++;
 
@@ -495,8 +534,10 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             (*jumps)++;
             if (!in_call)
                 break;                        /* the ring: a jump ends it */
-            va = 0x80000000u | (target & 0x0FFFFFFFu);
+            va = 0x80000000u | (target & PB_PHYS_MASK);
             end_va = va + 0x400000u;
+            if (end_va > 0x80000000u + PB_RAM_BYTES)
+                end_va = 0x80000000u + PB_RAM_BYTES;
             continue;
         }
         if ((w & 0xFFFF0003u) == 0x00020000u) {  /* RETURN */
@@ -506,7 +547,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
         }
         if ((w & 3u) == 2u) {                    /* CALL */
             if (!in_call) {
-                uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
+                uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & PB_PHYS_MASK);
                 s_tot_calls++;
                 s_in_call = 1;
                 words += pb_walk_segment(sub, sub + 0x400000u, 1, jumps, unknown);
@@ -524,7 +565,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                 uint32_t m = noninc ? method : method + i * 4;
                 note(subch, m);
                 if (s_exec_enabled)
-                    exec_word(subch, m, *(const uint32_t *)(mem + va));
+                    exec_word(subch, m, xbox_rd32(va));
                 va += 4;
                 words++;
             }
@@ -535,7 +576,15 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
     return words;
 }
 
+static void pb_scan_segment(uint32_t start_va, uint32_t end_va);
 void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+{
+    uint64_t t = nv2a_prof_on() ? xbox_HostNowNs() : 0;
+    pb_scan_segment(start_va, end_va);
+    if (t) g_nv2a_prof[NV2A_PROF_WALK] += xbox_HostNowNs() - t;
+}
+
+static void pb_scan_segment(uint32_t start_va, uint32_t end_va)
 {
     uint32_t words, jumps = 0, unknown = 0;
 

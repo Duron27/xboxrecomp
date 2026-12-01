@@ -41,8 +41,10 @@ void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
 void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
 void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
 void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
-void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
+void nv2a_vsh_constant_word(uint32_t comp, uint32_t word); /* _CONSTANT(i): comp = i % 4 */
 void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
+/* Whether a program run may write c[] (it then must not run on two threads). */
+uint32_t nv2a_vsh_cxt_write(void);
 
 /* Run the program from the start slot on one vertex. Inputs are the ten
  * attribute values as floats. Returns 0 if there is no program to run (no
@@ -57,5 +59,9 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
  * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
+
+uint32_t nv2a_vsh_trace_program(int *uses_arl);
+int nv2a_vsh_program_span(const uint32_t (**prog)[4], uint32_t *count,
+                          const float (**consts)[4]);
 
 #endif

@@ -297,6 +297,14 @@ static void test_save_dir_root(void)
     snprintf(want, sizeof want, "%s" SEP "TitleCache" SEP "LocalCache08.bin", g_user);
     expect("q:\\CACHE\\LocalCache08.bin", want, "and its CACHE goes to <user>/TitleCache");
 
+    /* "PartitionN\" is the volume's root directory, not the raw device: the
+     * dashboard lists its fonts with FindFirstFile("y:\*.xtf"), which opens
+     * Partition2\. Only the bare "PartitionN" is the partition image. */
+    p = host("\\Device\\Harddisk0\\Partition2\\");
+    check(p && !strstr(p, ".img"), "Partition2\\ is a directory, not the partition image");
+    p = host("\\Device\\Harddisk0\\Partition2");
+    check(p && strstr(p, "Partition2.img"), "bare Partition2 is still the partition image");
+
     check(xbox_path_tree("\\Device\\Harddisk0\\Partition1\\CACHE\\x") == XBOX_TREE_USER,
           "xbox_path_tree: CACHE is the user tree");
     check(xbox_path_tree("\\Device\\Harddisk0\\Partition1\\x") == XBOX_TREE_GAME,

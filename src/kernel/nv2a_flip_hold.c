@@ -2,6 +2,7 @@
  * nv2a_flip_hold.c - when a flip may complete (see nv2a_flip_hold.h).
  */
 #include "nv2a_flip_hold.h"
+#include "xbox_va.h"
 
 int xbox_FlipHoldSwap(XboxFlipHold *h, uint32_t param)
 {
@@ -154,13 +155,13 @@ int xbox_FrameCounterOwned(XboxFrameCounterWatch *w, int seeded,
 int xbox_FrameCounterBump(XboxFrameCounterBump *b, volatile uint32_t *word,
                           int pacing, uint32_t now_ms)
 {
-    uint32_t cur = *word;
+    uint32_t cur = xbox_le32((const void *)word);
     int was = b->watch.owned;
 
     if (pacing && xbox_FrameCounterOwned(&b->watch, b->seeded,
                                          b->last_written, cur, now_ms))
         return was ? XBOX_FRAME_COUNTER_TITLES : XBOX_FRAME_COUNTER_HANDED_OVER;
-    *word = cur + 1;
+    xbox_st_le32((void *)word, cur + 1);
     b->last_written = cur + 1;
     b->seeded = 1;
     return was ? XBOX_FRAME_COUNTER_HANDED_BACK : XBOX_FRAME_COUNTER_BUMPED;

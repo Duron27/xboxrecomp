@@ -1,6 +1,7 @@
 /*
  * apu_wav.c -- the WAV tap on the APU's output. See apu_wav.h.
  */
+#include "../platform/recomp_exit_hook.h"
 #include "apu_wav.h"
 
 #include <stdio.h>
@@ -161,7 +162,7 @@ int apu_wav_open(const char *path, double max_secs)
     }
     if (ok && !s_hooks) {
         s_hooks = 1;
-        atexit(wav_atexit);
+        recomp_at_exit(wav_atexit);
 #if defined(_WIN32)
         SetConsoleCtrlHandler(wav_ctrl, TRUE);
 #endif

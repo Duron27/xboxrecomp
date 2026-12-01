@@ -1,5 +1,7 @@
 #include "guest_vmem.h"
 #include "xbox_memory_layout.h"
+#include "xbox_va.h"
+#include <sys/mman.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +43,14 @@ static uint32_t page_index(uint32_t va) { return (va - s_lo) / VMEM_PAGE; }
 
 int guest_vmem_active(void) { return s_pages != NULL; }
 
+void *guest_vmem_host_ptr(uint32_t va)
+{
+    if (!s_pages || va < s_lo || va >= s_top
+        || s_pages[page_index(va)].state != MEM_COMMIT_FLAG)
+        return NULL;
+    return (void *)((intptr_t)va + s_offset);
+}
+
 /* How far up from `host` the host address space is free, at most `limit`
  * bytes. The guest's user range and the host's are not the same thing: with the
  * guest image mapped at 0x10000, guest 0x7FFD0000 is host 0x7FFE0000, which on
@@ -81,6 +91,29 @@ int guest_vmem_init(ptrdiff_t offset, uint64_t mirror_lo, uint64_t mirror_top)
     s_offset = offset;
     s_mirror_lo = (uint32_t)mirror_lo;
     s_lo = (uint32_t)mirror_top;
+#ifdef XBOX_GUEST_TABLE
+    /* Table model (xbox_va.h): one ordinary host block for the whole tracked
+     * range, entered in the guest address table, so a reservation is
+     * contiguous on the host and va + s_offset stays the rule below. The
+     * range can be capped (RECOMP_EXT_VMA_MB) where host memory is short --
+     * the Xbox 360 -- since the host may commit it all. */
+    (void)host_free_run;
+    bytes = GUEST_VMEM_TOP - s_lo;
+    {
+        const char *mb = getenv("RECOMP_EXT_VMA_MB");
+        if (mb && atoi(mb) > 0 && (size_t)atoi(mb) << 20 < bytes)
+            bytes = (size_t)atoi(mb) << 20;
+    }
+    bytes &= ~(size_t)0xFFFFF;
+    host = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (host == MAP_FAILED) {
+        fprintf(stderr, "  Extended VMA: no host memory for %zu MB; the tracker stays off\n",
+                bytes >> 20);
+        return 0;
+    }
+    xbox_va_map(s_lo, (uint32_t)bytes, host);
+    s_offset = (ptrdiff_t)((uintptr_t)host - (uintptr_t)s_lo);
+#else
     host = (void *)((uintptr_t)s_lo + (uintptr_t)offset);
 
     bytes = host_free_run((uintptr_t)host, GUEST_VMEM_TOP - s_lo) & ~(size_t)0xFFFF;
@@ -91,6 +124,7 @@ int guest_vmem_init(ptrdiff_t offset, uint64_t mirror_lo, uint64_t mirror_top)
                         " the tracker stays off\n", host, GetLastError());
         return 0;
     }
+#endif
     s_top = s_lo + (uint32_t)bytes;
     s_pages = calloc(bytes / VMEM_PAGE, sizeof s_pages[0]);
     if (!s_pages) {
@@ -118,6 +152,11 @@ static int extvma_commit(uint32_t start, uint32_t end)
 {
     void *host = (void *)((uintptr_t)start + (uintptr_t)s_offset);
 
+#ifdef XBOX_GUEST_TABLE
+    /* Always backed; zero, as a commit is (a decommit already zeroed). */
+    (void)host;
+    return 1;
+#endif
     if (!VirtualAlloc(host, (SIZE_T)(end - start), MEM_COMMIT, PAGE_READWRITE)) {
         fprintf(stderr, "guest_vmem: failed to commit %p (%u bytes, error %lu)\n",
                 host, end - start, GetLastError());

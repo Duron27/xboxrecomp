@@ -203,6 +203,10 @@ typedef struct {
     volatile uint32_t      owner_site;
     volatile unsigned long owner_tid;
     volatile long          depth;
+    /* Threads blocked in Enter, and a count of contended acquisitions, for
+     * the handoff in Leave (cs_handoff_wait). */
+    volatile LONG          waiters;
+    volatile LONG          handoffs;
 } XBOX_CS_SLOT;
 
 static XBOX_CS_SLOT g_cs_table[XBOX_CS_TABLE_SIZE];
@@ -267,7 +271,7 @@ static int g_cs_single_mode = -1;   /* 0 shadow, 1 single, 2 guest-struct */
  * semaphore, one per lock for the lock's life. The owner field holds the
  * taking thread's TIB address: a guest pointer every thread that runs
  * guest code has. Off by default (RECOMP_CS_MODE=guest). */
-extern ptrdiff_t g_xbox_mem_offset;   /* fully declared below */
+#include "xbox_va.h"
 
 static uint32_t xbox_cs_guest_tid(void)
 {
@@ -288,7 +292,7 @@ static uint32_t xbox_cs_guest_tid(void)
 
 static int cs_guest_is_cs(const uint8_t* g)
 {
-    return *(volatile const uint32_t*)(g + 0x00) == CS_GUEST_MARKER;
+    return xbox_le32(g) == CS_GUEST_MARKER;
 }
 
 #define CS_SEM_TABLE 4096u
@@ -425,7 +429,7 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
  */
 /* The guest VA is what cross-references against a disassembly; the native
  * pointer does not. */
-extern ptrdiff_t g_xbox_mem_offset;
+#include "xbox_va.h"
 
 extern RECOMP_TLS uint32_t g_esp;
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
@@ -448,8 +452,7 @@ static void xbox_guest_backtrace(int depth)
     if (!sp || !g_xbox_code_hi)
         return;
     for (i = 0; i < 256 && shown < depth; i++) {
-        uint32_t word = *(const uint32_t *)((uintptr_t)(sp + i * 4)
-                                            + g_xbox_mem_offset);
+        uint32_t word = xbox_rd32(sp + i * 4);
         if (word >= g_xbox_code_lo && word < g_xbox_code_hi) {
             fprintf(stderr, "  [CS]     guest 0x%08X\n", word);
             shown++;
@@ -483,8 +486,7 @@ static int xbox_crt_lock_index(uint32_t guest_va)
     if (!g_crt_lock_table)
         return -1;
     for (i = 0; i < g_crt_lock_count; i++) {
-        uint32_t slot = *(const uint32_t *)((uintptr_t)(g_crt_lock_table + i * 8)
-                                            + g_xbox_mem_offset);
+        uint32_t slot = xbox_rd32(g_crt_lock_table + i * 8);
         if (slot == guest_va)
             return (int)i;
     }
@@ -516,7 +518,7 @@ static void crt_lock_trace(const char *what, PRTL_CRITICAL_SECTION guest)
     }
     if (!enabled)
         return;
-    va = (uint32_t)((uintptr_t)guest - (uintptr_t)g_xbox_mem_offset);
+    va = xbox_host_to_va(guest);
     idx = xbox_crt_lock_index(va);
     /* "all" logs by address as well as index. Whether a lock's release is
      * missing or merely unrecognised by the index lookup are different bugs,
@@ -579,53 +581,90 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     }
 }
 
+/* Leaving a lock someone is waiting for lets them have it.
+ *
+ * On the console that is the scheduler's doing: one CPU, and LeaveCritical-
+ * Section with a waiter sets its event with a priority boost, so the waiter
+ * preempts the thread that let go before that thread can take the lock
+ * again. On a host with many cores the releasing thread runs straight on,
+ * and a title that holds a lock across each frame and re-takes it at once
+ * starves whoever waits: Simpsons Hit & Run's main thread renders its legal
+ * screen at 600 fps holding the lock its loader needs, and loading crawled
+ * at a file every few seconds. So the last Leave of a lock with a waiter
+ * yields until a waiter has taken it, as the preemption would have, or a
+ * couple of milliseconds pass. RECOMP_CS_HANDOFF=0 turns it off. */
+static int cs_handoff_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CS_HANDOFF");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static void cs_handoff_wait(XBOX_CS_SLOT* slot, LONG gen)
+{
+    DWORD start = GetTickCount();
+    int spins = 0;
+
+    while (slot->handoffs == gen && slot->waiters > 0) {
+        if (++spins < 64)
+            SwitchToThread();
+        else if (GetTickCount() - start > 2)
+            break;
+        else
+            Sleep(0);
+    }
+}
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
     if (g_cs_single_mode == 2) {           /* guest-struct mode */
         uint8_t* g = (uint8_t*)CriticalSection;
-        uint32_t gva = (uint32_t)((uintptr_t)g - (uintptr_t)g_xbox_mem_offset);
-        volatile LONG* lock = (volatile LONG*)(g + 0x10);
-        uint32_t* rec  = (uint32_t*)(g + 0x14);
-        volatile uint32_t* owner = (volatile uint32_t*)(g + 0x18);
+        uint32_t gva = xbox_host_to_va(g);
+        uint8_t* lock = g + 0x10;          /* guest words: LE */
+        uint8_t* rec  = g + 0x14;
+        uint8_t* owner = g + 0x18;
         uint32_t me = xbox_cs_guest_tid();
-        LONG v = InterlockedCompareExchange(lock, 0, -1);
+        LONG v = (LONG)xbox_atomic_cas32(lock, 0xFFFFFFFFu, 0);
         if (cs_guest_is_cs(g)) {
             if (v == -1) {                 /* was free: ours */
-                *owner = me;
-                *rec = 1;
+                xbox_st_le32(owner, me);
+                xbox_st_le32(rec, 1);
                 return;
             }
-            if (*owner == me) {            /* ours: recurse */
-                InterlockedIncrement(lock);
-                (*rec)++;
+            if (xbox_le32(owner) == me) {            /* ours: recurse */
+                (LONG)(xbox_atomic_add32(lock, 1) + 1);
+                xbox_st_le32(rec, xbox_le32(rec) + 1);
                 return;
             }
             {
-                LONG v2 = InterlockedIncrement(lock);
-                if (v2 == 0 || *owner == me) {
-                    if (*owner != me) { *owner = me; *rec = 1; }
-                    else (*rec)++;
+                LONG v2 = (LONG)(xbox_atomic_add32(lock, 1) + 1);
+                if (v2 == 0 || xbox_le32(owner) == me) {
+                    if (xbox_le32(owner) != me) { xbox_st_le32(owner, me); xbox_st_le32(rec, 1); }
+                    else xbox_st_le32(rec, xbox_le32(rec) + 1);
                     return;
                 }
                 HANDLE sem = xbox_cs_sem(gva, 1);
                 if (sem) {
                     WaitForSingleObject(sem, INFINITE);
-                    *owner = me;
-                    *rec = 1;
+                    xbox_st_le32(owner, me);
+                    xbox_st_le32(rec, 1);
                 } else {
                     /* No semaphore room (table full): the bytes are still
                      * ours to wait on -- spin at yield priority rather than
                      * split the lock with the shadow path. */
-                    while (InterlockedCompareExchange(lock, 0, -1) != -1)
+                    while ((LONG)xbox_atomic_cas32(lock, 0xFFFFFFFFu, 0) != -1)
                         SwitchToThread();
-                    *owner = me;
-                    *rec = 1;
+                    xbox_st_le32(owner, me);
+                    xbox_st_le32(rec, 1);
                 }
             }
             return;
         }
-        if (v == 0 && *owner == 0 && *rec == 0
-                  && *(volatile uint32_t*)(g + 0x08) == 0) {
+        if (v == 0 && xbox_le32(owner) == 0 && xbox_le32(rec) == 0
+                  && xbox_le32(g + 0x08) == 0) {
             /* Statically zeroed, never announced: claim by ownership. The
              * list entry being nulled too keeps the claim conservative --
              * an initialised one is self-linked, not zero. The claim
@@ -633,11 +672,10 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
              * lock from here on; the lock word goes to -1 first, so a
              * racing Enter that reads the marker sees a free fast lock,
              * not one frozen mid-claim. */
-            if (InterlockedCompareExchange((volatile LONG*)owner,
-                                           (LONG)me, 0) == 0) {
-                *(volatile LONG*)lock = -1;         /* free, fast layout */
-                *(volatile uint32_t*)(g + 0x00) = CS_GUEST_MARKER;
-                *rec = 1;
+            if (xbox_atomic_cas32(owner, 0, me) == 0) {
+                xbox_st_le32(lock, 0xFFFFFFFFu);         /* free, fast layout */
+                xbox_st_le32(g, CS_GUEST_MARKER);
+                xbox_st_le32(rec, 1);
                 return;
             }
         }
@@ -657,13 +695,11 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
                         " (held by thread %lu)\n",
                 GetCurrentThreadId(),
-                (uint32_t)((uintptr_t)CriticalSection
-                           - (uintptr_t)g_xbox_mem_offset),
+                xbox_host_to_va(CriticalSection),
                 (unsigned long)(uintptr_t)cs->OwningThread);
         {
             int idx = xbox_crt_lock_index(
-                (uint32_t)((uintptr_t)CriticalSection
-                           - (uintptr_t)g_xbox_mem_offset));
+                xbox_host_to_va(CriticalSection));
             if (idx >= 0)
                 fprintf(stderr, "  [CS]   that is CRT lock %d\n", idx);
         }
@@ -685,13 +721,21 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     /* Contended: the holder is a guest thread that needs the CPU to leave
      * it (RECOMP_GUEST_LOCK), so tell the waiters the CPU is free now. */
     xbox_GuestCpuBlocked();
-    EnterCriticalSection(cs);
+    {
+        XBOX_CS_SLOT* ws = xbox_cs_slot_of(cs);
+        if (ws)
+            InterlockedIncrement(&ws->waiters);
+        EnterCriticalSection(cs);
+        if (ws) {
+            InterlockedDecrement(&ws->waiters);
+            InterlockedIncrement(&ws->handoffs);
+        }
+    }
     xbox_cs_note_owner(cs);
     if (g_cs_contention_reports <= 16) {
         fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",
                 GetCurrentThreadId(),
-                (uint32_t)((uintptr_t)CriticalSection
-                           - (uintptr_t)g_xbox_mem_offset));
+                xbox_host_to_va(CriticalSection));
         fflush(stderr);
     }
     }
@@ -701,21 +745,21 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
 {
     if (g_cs_single_mode == 2 && cs_guest_is_cs((const uint8_t*)CriticalSection)) {
         uint8_t* g = (uint8_t*)CriticalSection;
-        uint32_t gva = (uint32_t)((uintptr_t)g - (uintptr_t)g_xbox_mem_offset);
-        volatile LONG* lock = (volatile LONG*)(g + 0x10);
-        uint32_t* rec  = (uint32_t*)(g + 0x14);
-        volatile uint32_t* owner = (volatile uint32_t*)(g + 0x18);
-        if (*owner != xbox_cs_guest_tid())
+        uint32_t gva = xbox_host_to_va(g);
+        uint8_t* lock = g + 0x10;          /* guest words: LE */
+        uint8_t* rec  = g + 0x14;
+        uint8_t* owner = g + 0x18;
+        if (xbox_le32(owner) != xbox_cs_guest_tid())
             return;                        /* not ours: ignore, as the shadow does */
-        if (--(*rec) == 0) {
-            *owner = 0;
-            if (InterlockedDecrement(lock) >= 0) {  /* waiters pending */
+        if ((xbox_st_le32(rec, xbox_le32(rec) - 1), xbox_le32(rec) == 0)) {
+            xbox_st_le32(owner, 0);
+            if ((LONG)(xbox_atomic_add32(lock, 0xFFFFFFFFu) - 1) >= 0) {  /* waiters pending */
                 HANDLE sem = xbox_cs_sem(gva, 0);   /* inserted at first wait */
                 if (sem)
                     ReleaseSemaphore(sem, 1, NULL);
             }
         } else {
-            InterlockedDecrement(lock);
+            (LONG)(xbox_atomic_add32(lock, 0xFFFFFFFFu) - 1);
         }
         return;
     }
@@ -724,8 +768,14 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     if (cs) {
         InterlockedIncrement(&g_cs_leaves);
         crt_lock_trace("drop", CriticalSection);
+        XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
+        int last = slot && slot->depth <= 1;
+        LONG gen = slot ? slot->handoffs : 0;
+        int wanted = last && slot->waiters > 0 && cs_handoff_on();
         xbox_cs_clear_owner(cs);
         LeaveCriticalSection(cs);
+        if (wanted)
+            cs_handoff_wait(slot, gen);
     }
     }
 }
@@ -734,13 +784,13 @@ VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalS
 {
     if (g_cs_single_mode == 2) {
         uint8_t* g = (uint8_t*)CriticalSection;
-        *(uint32_t*)(g + 0x00) = 0x00040001u;   /* Type 1, Size 4 (as measured) */
-        *(uint32_t*)(g + 0x04) = 0;
-        *(uint32_t*)(g + 0x08) = (uint32_t)((uintptr_t)g + 0x08 - (uintptr_t)g_xbox_mem_offset);  /* Flink: self */
-        *(uint32_t*)(g + 0x0C) = (uint32_t)((uintptr_t)g + 0x08 - (uintptr_t)g_xbox_mem_offset);  /* Blink: self */
-        *(uint32_t*)(g + 0x10) = (uint32_t)-1;  /* LockCount: free */
-        *(uint32_t*)(g + 0x14) = 0;              /* RecursionCount */
-        *(uint32_t*)(g + 0x18) = 0;              /* OwningThread */
+        xbox_st_le32(g + 0x00, 0x00040001u);   /* Type 1, Size 4 (as measured) */
+        xbox_st_le32(g + 0x04, 0);
+        xbox_st_le32(g + 0x08, (xbox_host_to_va(g) + 0x08));  /* Flink: self */
+        xbox_st_le32(g + 0x0C, (xbox_host_to_va(g) + 0x08));  /* Blink: self */
+        xbox_st_le32(g + 0x10, (uint32_t)-1);  /* LockCount: free */
+        xbox_st_le32(g + 0x14, 0);              /* RecursionCount */
+        xbox_st_le32(g + 0x18, 0);              /* OwningThread */
         return;
     }
     /* Creating the shadow here is not required -- Enter does it -- but doing
@@ -754,6 +804,13 @@ VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalS
 
 ULONG __stdcall xbox_RtlNtStatusToDosError(NTSTATUS Status)
 {
+    /* A Win32 error carried as a status (facility 7, FACILITY_NTWIN32: the
+     * 0x8007xxxx / 0xC007xxxx forms) is that error, as the NT mapping has
+     * it. XNet reports socket errors this way, 0x80072733 for
+     * WSAEWOULDBLOCK, and WSAGetLastError has to read 10035 back. */
+    if (((ULONG)Status & 0x0FFF0000u) == 0x00070000u && ((ULONG)Status & 0x80000000u))
+        return (ULONG)Status & 0xFFFFu;
+
     switch (Status) {
         case STATUS_SUCCESS:                    return ERROR_SUCCESS;
         case STATUS_INVALID_PARAMETER:          return ERROR_INVALID_PARAMETER;

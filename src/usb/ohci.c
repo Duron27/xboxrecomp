@@ -36,7 +36,7 @@
 #endif
 
 /* The runtime maps guest memory at a fixed host offset. */
-extern ptrdiff_t xbox_GetMemoryOffset(void);
+#include "../kernel/xbox_va.h"
 
 /* Calling the title's interrupt service routine.
  *
@@ -538,20 +538,20 @@ static uint32_t rd32(uint32_t va)
     va = bus_resolve(va);
     if (!guest_ok(va, 4))
         return 0;
-    return *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va);
+    return xbox_rd32(va);
 }
 static void wr32(uint32_t va, uint32_t v)
 {
     va = bus_resolve(va);
     if (!guest_ok(va, 4))
         return;
-    *(uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + va) = v;
+    xbox_wr32(va, v);
 }
 static uint8_t *guest_ptr(uint32_t va, uint32_t bytes)
 {
     va = bus_resolve(va);
     return guest_ok(va, bytes)
-         ? (uint8_t *)xbox_GetMemoryOffset() + va : NULL;
+         ? XBOX_VA8(va) : NULL;
 }
 
 /* Transfer counts for RECOMP_USB_STATS: input reports served, control
@@ -909,14 +909,12 @@ static int ohci_isr_call(int index)
     uint32_t kinterrupt = xbox_GetConnectedInterrupt(OHCI_VECTOR);
     uint32_t routine, context;
     recomp_func_t fn;
-    uint8_t *mem;
 
     if (!kinterrupt)
         return -1;                      /* nothing connected yet            */
 
-    mem     = (uint8_t *)xbox_GetMemoryOffset();
-    routine = *(uint32_t *)(mem + kinterrupt + 0);
-    context = *(uint32_t *)(mem + kinterrupt + 4);
+    routine = xbox_rd32((kinterrupt) + 0);
+    context = xbox_rd32((kinterrupt) + 4);
     if (!routine)
         return -1;
 
@@ -928,9 +926,9 @@ static int ohci_isr_call(int index)
         return -1;
     }
 
-    g_esp -= 4; *(uint32_t *)(mem + g_esp) = context;      /* arg 2 */
-    g_esp -= 4; *(uint32_t *)(mem + g_esp) = kinterrupt;   /* arg 1 */
-    g_esp -= 4; *(uint32_t *)(mem + g_esp) = 0xDEADBEEFu;  /* return address */
+    g_esp -= 4; xbox_wr32(g_esp, context);      /* arg 2 */
+    g_esp -= 4; xbox_wr32(g_esp, kinterrupt);   /* arg 1 */
+    g_esp -= 4; xbox_wr32(g_esp, 0xDEADBEEFu);  /* return address */
 
     { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
     return (int)(g_eax & 1u);
@@ -1371,7 +1369,7 @@ void xbox_OhciInit(void)
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */
     }
-#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX)
+#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX) && !defined(__XSDK__)
     /* No decoder for this host's instructions, so a trapped access could not
      * be answered. Leave the aperture as plain memory -- the title then sees
      * no controller, exactly as with RECOMP_USB unset -- and say so. */
@@ -1395,18 +1393,25 @@ void xbox_OhciInit(void)
      * A failed protect switches the model off rather than leaving it half on:
      * a controller whose registers read as zero out of RAM is exactly the
      * situation this exists to end, and it would look identical. */
+#if defined(__XSDK__)
+    /* Xbox 360: the CPU is interpreted, and it hands every access to an owned
+     * register to xbox_OhciMmioAccess (xbox_MmioOwns); nothing has to fault. */
+    if (0)
+#endif
     {
         ptrdiff_t off = xbox_GetMemoryOffset();
         int i;
 
-        if (!off) {
+        /* A native layout maps the guest at its own addresses: offset 0 is
+         * then the mapping, not its absence. */
+        if (!off && !xbox_MemoryLayoutIsNative()) {
             s_enabled = 0;
             fprintf(stderr, "  OHCI: guest memory not mapped yet; disabled\n");
             return;
         }
         for (i = 0; i < 2; i++) {
             DWORD old_protect;
-            LPVOID at = (LPVOID)((uintptr_t)off + s_hc[i].base);
+            LPVOID at = (LPVOID)XBOX_VA8(s_hc[i].base);
             if (!VirtualProtect(at, XBOX_OHCI_SIZE, PAGE_NOACCESS,
                                 &old_protect)) {
                 s_enabled = 0;
@@ -1445,6 +1450,30 @@ static OhciController *hc_for(uint32_t va)
 int xbox_OhciOwnsAddress(uint32_t xbox_va)
 {
     return hc_for(xbox_va) != NULL;
+}
+
+/* Direct access (xbox_MmioRead/Write): an 8-byte access is two registers. */
+int xbox_OhciMmioAccess(uint32_t xbox_va, int size, int is_write, uint64_t *val)
+{
+    OhciController *hc = hc_for(xbox_va);
+    uint32_t off;
+
+    if (!hc)
+        return 0;
+    off = xbox_va - hc->base;
+    if (is_write) {
+        if (size == 8) {
+            ohci_write(hc, off, (uint32_t)*val, 4);
+            ohci_write(hc, off + 4, *val >> 32, 4);
+        } else {
+            ohci_write(hc, off, *val, size);
+        }
+    } else if (size == 8) {
+        *val = ohci_read(hc, off, 4) | (ohci_read(hc, off + 4, 4) << 32);
+    } else {
+        *val = ohci_read(hc, off, size);
+    }
+    return 1;
 }
 
 #if defined(OHCI_TRAP_POSIX) || defined(OHCI_TRAP_WIN32)

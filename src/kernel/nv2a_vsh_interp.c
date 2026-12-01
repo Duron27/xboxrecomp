@@ -84,6 +84,7 @@ void nv2a_vsh_set_start_slot(uint32_t slot)
     }
 }
 void nv2a_vsh_set_cxt_write(uint32_t enable) { s_cxt_write = enable; }
+uint32_t nv2a_vsh_cxt_write(void) { return s_cxt_write; }
 
 void nv2a_vsh_set_constant_load(uint32_t index)
 {
@@ -93,8 +94,15 @@ void nv2a_vsh_set_constant_load(uint32_t index)
         fprintf(stderr, "  [VSH] constant load -> c[%u]\n", index);
 }
 
-void nv2a_vsh_constant_word(uint32_t word)
+/* SET_TRANSFORM_CONSTANT(i): the component is the method's own, i % 4, and
+ * the load pointer moves on after component 3 is written (xemu
+ * SET_TRANSFORM_CONSTANT). A running count of words instead drifted on a
+ * title that writes part of a vector -- xyz of a row -- and every constant
+ * after it in that upload landed one word over: rows of a matrix shifted,
+ * a cable or a tail stretched across the screen. */
+void nv2a_vsh_constant_word(uint32_t comp, uint32_t word)
 {
+    s_const_word = comp & 3;
     if (s_const_load < NV2A_VSH_CONSTANTS)
         memcpy(&s_const[s_const_load][s_const_word], &word, 4);
     else if (vsh_dump_enabled()) {
@@ -111,10 +119,9 @@ void nv2a_vsh_constant_word(uint32_t word)
                     s_const[s_const_load][1], s_const[s_const_load][2],
                     s_const[s_const_load][3]);
     }
-    if (++s_const_word == 4) {
-        s_const_word = 0;
+    if (s_const_word == 3)
         s_const_load++;
-    }
+    s_const_word = (s_const_word + 1) & 3;
 }
 
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
@@ -705,5 +712,54 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
             return 1;
         }
     }
+    return 0;
+}
+
+/* For the frame trace: a hash of the program from the start slot to FINAL,
+ * whether it uses ARL (relative constant reads -- skinning palettes), and a
+ * disassembly the first time each program is seen. */
+uint32_t nv2a_vsh_trace_program(int *uses_arl)
+{
+    static uint32_t seen[64];
+    static int nseen;
+    uint32_t h = 2166136261u, t;
+    int i, arl = 0;
+
+    for (t = s_start_slot; t < NV2A_VSH_SLOTS; t++) {
+        for (i = 0; i < 4; i++)
+            h = (h ^ s_program[t][i]) * 16777619u;
+        if (field(s_program[t], 1, 21, 4) == 13)
+            arl = 1;
+        if (field(s_program[t], 3, 0, 1))
+            break;
+    }
+    if (uses_arl)
+        *uses_arl = arl;
+    for (i = 0; i < nseen; i++)
+        if (seen[i] == h)
+            return h;
+    if (nseen < 64) {
+        seen[nseen++] = h;
+        fprintf(stderr, "[FTRACE] program %08X (start %u)%s:\n", h, s_start_slot,
+                arl ? " uses ARL" : "");
+        dump_program(s_start_slot);
+    }
+    return h;
+}
+
+/* The program from the start slot through its FINAL instruction, and the
+ * constant bank, for a back end that runs programs itself. 0: no FINAL. */
+int nv2a_vsh_program_span(const uint32_t (**prog)[4], uint32_t *count,
+                          const float (**consts)[4])
+{
+    uint32_t t;
+
+    for (t = s_start_slot; t < NV2A_VSH_SLOTS; t++)
+        if (field(s_program[t], 3, 0, 1)) {
+            *prog = (const uint32_t (*)[4])s_program[s_start_slot];
+            *count = t - s_start_slot + 1;
+            *consts = (const float (*)[4])s_const;
+            return 1;
+        }
     return 0;
 }

@@ -41,8 +41,29 @@ void xbox_HostTimerThreadInit(void);
  * between two sleeps is kept for the next one, so a DPC queued then is not
  * waited out. One sleeper (the timer thread); any number of wakers. The
  * caller re-reads its clock afterwards, as with xbox_HostSleepNs. */
+/* The timer thread's sleep, ended early by xbox_HostTimerWake. ONLY the
+ * timer thread may call it: the wake is one flag and one condition variable,
+ * and another thread sleeping here takes the wake meant for the timer thread
+ * and clears it. The PFB ack thread (20 us loop) and the software-method
+ * wait did, and every trap, DPC and timer wake-up came a vblank late
+ * (Conker: 2.5 ms a software method, 70% of the GPU thread's time). Other
+ * threads use xbox_HostSleepNs. */
 void xbox_HostTimerSleepNs(uint64_t ns);
 void xbox_HostTimerWake(void);
+
+/* Where the calling thread runs, on a host that leaves that to the program.
+ * The Xbox 360 (xsdk) starts every thread on its creator's hardware thread,
+ * so without this the whole emulator shared hardware thread 0 of six: the
+ * guest spun on a pushbuffer the GPU thread could not get the core to
+ * drain. Elsewhere it does nothing (the OS spreads threads; native
+ * behaviour stays as it was). RECOMP_XSDK_PLACE=0 turns it off. */
+enum {
+    XBOX_THREAD_GUEST,      /* the title's threads: core 0 alone */
+    XBOX_THREAD_GPU,        /* the pushbuffer walker and presenter: core 1 */
+    XBOX_THREAD_AUDIO,      /* core 2 */
+    XBOX_THREAD_SERVICE     /* everything else: pollers, timers */
+};
+void xbox_HostThreadPlace(int role);
 
 #ifdef __cplusplus
 }

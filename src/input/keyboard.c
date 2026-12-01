@@ -20,6 +20,8 @@
 #include "input_map.h"
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <time.h>
 
 /* Reading this needs no lock. Each entry is written only by the window's
  * thread and read only by the game's poll, one byte at a time, and a press
@@ -35,6 +37,72 @@ void xbox_InputKeySet(int vk, int down)
 void xbox_InputKeysClear(void)
 {
     memset((void *)s_key_down, 0, sizeof s_key_down);
+}
+
+/* Mouse look: motion the window saw since the game last polled, in mouse
+ * counts. Written by the window's thread, drained by the poll. */
+static long s_mouse_dx, s_mouse_dy;
+
+void xbox_InputMouseMove(int dx, int dy)
+{
+    __atomic_add_fetch(&s_mouse_dx, dx, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_mouse_dy, dy, __ATOMIC_RELAXED);
+}
+
+static double env_num(const char *name, double def)
+{
+    const char *v = getenv(name);
+    double d = v && *v ? strtod(v, NULL) : 0.0;
+    return d > 0.0 ? d : def;
+}
+
+/* The mouse's speed as a right-stick deflection: the title turns at a rate
+ * set by the deflection, so speed (counts per second, not counts per poll)
+ * keeps the turn the same whatever the poll rate. A poll that saw no motion
+ * keeps the last deflection for MOUSE_HOLD seconds, so polling faster than
+ * the mouse reports does not flicker the stick to centre and back. Small
+ * motions start at RECOMP_MOUSE_DZ of full throw so the title's own dead
+ * zone does not eat them. RECOMP_MOUSE_SENS scales, RECOMP_MOUSE_INVERT_Y
+ * flips the vertical. Returns 0 while the mouse is still. */
+static int mouse_stick(short *rx, short *ry)
+{
+    static double last_t, hold_x, hold_y, hold_until;
+    struct timespec ts;
+    double t, dt, sens, full, dz, v[2], out[2];
+    long dx = __atomic_exchange_n(&s_mouse_dx, 0, __ATOMIC_RELAXED);
+    long dy = __atomic_exchange_n(&s_mouse_dy, 0, __ATOMIC_RELAXED);
+    int i;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    dt = t - last_t;
+    last_t = t;
+    if (!dx && !dy) {
+        if (t < hold_until) {
+            *rx = (short)hold_x; *ry = (short)hold_y;
+            return 1;
+        }
+        return 0;
+    }
+    if (dt < 1.0 / 240.0) dt = 1.0 / 240.0;
+    if (dt > 0.1) dt = 0.1;
+    sens = env_num("RECOMP_MOUSE_SENS", 1.0);
+    full = env_num("RECOMP_MOUSE_FULL", 1200.0);  /* counts/s for full throw */
+    dz = env_num("RECOMP_MOUSE_DZ", 0.25);
+    v[0] = dx / dt * sens;
+    v[1] = dy / dt * sens;     /* mouse up is stick down: look up, as titles read it */
+    if (getenv("RECOMP_MOUSE_INVERT_Y"))
+        v[1] = -v[1];
+    for (i = 0; i < 2; i++) {
+        double m = fabs(v[i]) / full;
+        if (m == 0.0) { out[i] = 0.0; continue; }
+        m = dz + (1.0 - dz) * (m > 1.0 ? 1.0 : m);
+        out[i] = (v[i] < 0 ? -m : m) * 32767.0;
+    }
+    hold_x = out[0]; hold_y = out[1];
+    hold_until = t + 0.05;
+    *rx = (short)out[0]; *ry = (short)out[1];
+    return 1;
 }
 
 int xbox_InputWin32SideVk(int vk, uint32_t lparam)
@@ -177,6 +245,14 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
      * these as a pressure never sees a press if they are 1), stick keys
      * are full deflection and opposite keys cancel. */
     xbox_InputMap_KeysResolve(&b, down, &out->Gamepad);
+    /* The mouse owns the right stick while it moves; I J K L otherwise. */
+    {
+        short rx, ry;
+        if (mouse_stick(&rx, &ry)) {
+            out->Gamepad.sThumbRX = rx;
+            out->Gamepad.sThumbRY = ry;
+        }
+    }
 
     /* The title's input layer looks for button edges, so the packet number
      * has to move whenever the state does or a press is never noticed. */

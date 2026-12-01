@@ -25,6 +25,7 @@
  * hit a million times is still one byte.
  */
 
+#include "../platform/recomp_exit_hook.h"
 #include <stdint.h>
 
 #ifdef RECOMP_ICALL_FEEDBACK
@@ -173,7 +174,7 @@ void recomp_icall_feedback_init(void)
      * the crash handler dumps too -- and why, if a title neither exits nor
      * crashes, you must call the dump yourself from wherever you decide the run
      * is over. There is deliberately no timer thread doing it behind your back. */
-    atexit(dump_at_exit);
+    recomp_at_exit(dump_at_exit);
 }
 
 #else  /* !RECOMP_ICALL_FEEDBACK */

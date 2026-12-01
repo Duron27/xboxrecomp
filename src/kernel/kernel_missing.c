@@ -220,7 +220,7 @@ void xbox_missing_note(const char *guest_path, uint32_t status,
         return;
 
     if (InterlockedExchange(&s_atexit_set, 1) == 0) {
-        atexit(at_exit);
+        recomp_at_exit(at_exit);
         recomp_exit_hook_set(xbox_missing_summary);   /* the windows' ExitProcess */
     }
 

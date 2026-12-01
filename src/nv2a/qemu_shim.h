@@ -92,9 +92,24 @@ static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
     /* For our use case (timer math), overflow is unlikely */
     return (uint64_t)(((double)a * b) / c);
 }
-#else
+#elif defined(__SIZEOF_INT128__)
 static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
     return (uint64_t)(((unsigned __int128)a * b) / c);
+}
+#else
+/* No 128-bit type (32-bit targets: the Xbox 360). Exact, in 32-bit halves,
+ * as QEMU's own fallback does. */
+static inline uint64_t muldiv64(uint64_t a, uint32_t b, uint32_t c) {
+    uint64_t hi = (a >> 32) * b, lo = (a & 0xFFFFFFFFu) * b;
+    uint64_t qhi = hi / c, rhi = hi % c;
+    uint64_t mid = (rhi << 32) + lo;   /* < c * 2^32 + 2^64: split again */
+    uint64_t qlo;
+    if (mid < lo) {                    /* wrapped: carry 2^64 */
+        qlo = (mid / c) + (UINT64_MAX / c) + ((UINT64_MAX % c + 1 + mid % c) / c);
+    } else {
+        qlo = mid / c;
+    }
+    return (qhi << 32) + qlo;
 }
 #endif
 

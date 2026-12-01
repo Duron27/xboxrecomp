@@ -97,6 +97,7 @@ static inline void qemu_thread_join(QemuThread *t) {
  * We access Xbox RAM via a global pointer, same as NV2A.
  * ============================================================ */
 
+#include "../kernel/xbox_va.h"   /* xbox_le32 & co: guest memory is LE */
 extern uint8_t *g_apu_ram_ptr; /* Set at init to point at Xbox 64MB RAM */
 /* Where a physical address the title handed the APU lives. See apu_core.c. */
 uint8_t *mcpx_apu_phys(uint64_t addr);
@@ -106,11 +107,11 @@ const char *mcpx_apu_phys_class(uint64_t addr);
 /* Little-endian physical memory reads */
 static inline uint32_t ldl_le_phys(void *as, hwaddr addr) {
     (void)as;
-    return *(uint32_t *)mcpx_apu_phys(addr);
+    return xbox_le32(mcpx_apu_phys(addr));
 }
 static inline uint16_t lduw_le_phys(void *as, hwaddr addr) {
     (void)as;
-    return *(uint16_t *)mcpx_apu_phys(addr);
+    return xbox_le16(mcpx_apu_phys(addr));
 }
 static inline uint8_t ldub_phys(void *as, hwaddr addr) {
     (void)as;
@@ -120,11 +121,11 @@ static inline uint8_t ldub_phys(void *as, hwaddr addr) {
 /* Little-endian physical memory writes */
 static inline void stl_le_phys(void *as, hwaddr addr, uint32_t val) {
     (void)as;
-    *(uint32_t *)mcpx_apu_phys(addr) = val;
+    xbox_st_le32(mcpx_apu_phys(addr), val);
 }
 static inline void stw_le_phys(void *as, hwaddr addr, uint16_t val) {
     (void)as;
-    *(uint16_t *)mcpx_apu_phys(addr) = val;
+    xbox_st_le16(mcpx_apu_phys(addr), val);
 }
 static inline void stb_phys(void *as, hwaddr addr, uint8_t val) {
     (void)as;

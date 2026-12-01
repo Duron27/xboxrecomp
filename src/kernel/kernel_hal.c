@@ -55,7 +55,7 @@ static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
 extern RECOMP_TLS uint32_t g_fs_base;
 /* The offset lifted code adds to every guest address; host code that reads
  * guest memory on its behalf uses the same one. */
-extern ptrdiff_t g_xbox_mem_offset;
+#include "xbox_va.h"
 
 /* Set by the lower that gave the one-CPU gate back (irql_track_gated): the
  * release point runs once the new level is written, below. */
@@ -65,7 +65,7 @@ static void irql_release_due(void);
 static void irql_publish(void)
 {
     if (g_fs_base)
-        *(volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + g_fs_base
+        *(volatile uint8_t *)XBOX_VA8(g_fs_base
                               + 0x24) = (uint8_t)g_current_irql;
     if (t_release_due)
         irql_release_due();
@@ -145,7 +145,7 @@ static void irql_holder_add(void *ra)
             s_holders[i].ra = ra;
             s_holders[i].guest_esp = g_esp;
             s_holders[i].guest_ra = g_esp
-                ? *(uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp) : 0;
+                ? xbox_rd32(g_esp) : 0;
             return;
         }
 }
@@ -350,7 +350,7 @@ static int s_dpc_on;            /* RECOMP_DPC_ON_RAISE, under the gate */
 static XBOX_THREAD_LOCAL int t_guest_thread;
 static XBOX_THREAD_LOCAL int t_in_dpc;
 static uint64_t s_irq_wait_ns;
-static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci" };
+static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci", "nic" };
 
 static struct {
     volatile LONG posted[XBOX_IRQ_LINES], on_holder[XBOX_IRQ_LINES],
@@ -540,9 +540,21 @@ static void irq_regs_restore(const IrqRegs *r)
  * inside another drain (a routine's own raises); never on a device-model
  * thread, whose DSOUND DPC could wait on that very thread (a trapped
  * front-end method cleared by the APU frame thread). */
+volatile long g_dpc_stat_here, g_dpc_stat_skip;
 static void dpc_run_here(void)
 {
     IrqRegs saved;
+
+    if (xbox_DpcPending() && (!t_guest_thread || t_in_dpc || t_in_isr || !xbox_DpcOnRaise())) {
+        g_dpc_stat_skip++;
+        if (getenv("RECOMP_NET_STATS")) {
+            static volatile long n;
+            if (n++ < 40)
+                fprintf(stderr, "  [DPC] skip: guest %d in_dpc %d in_isr %d on %d irql %d tid %lu\n",
+                        t_guest_thread, t_in_dpc, t_in_isr, xbox_DpcOnRaise(), (int)g_current_irql,
+                        (unsigned long)GetCurrentThreadId());
+        }
+    }
 
     if (!xbox_DpcPending() || !t_guest_thread || t_in_dpc || t_in_isr)
         return;
@@ -557,7 +569,7 @@ static void dpc_run_here(void)
      * the gate: a cycle. The one-CPU gate is
      * what a DPC's body is atomic against; passive code on another thread
      * may see its intermediate state, as it may on the timer thread. */
-    xbox_DpcDrainHere();
+    g_dpc_stat_here += xbox_DpcDrainHere();
     t_in_dpc = 0;
     irq_regs_restore(&saved);
 }
@@ -623,7 +635,7 @@ static void irq_run_pending(void)
  * routine's own kernel calls do not nest another. */
 void xbox_IrqSafePoint(void)
 {
-    if (!s_irq_pending)
+    if (!s_irq_pending && !(g_current_irql < DISPATCH_LEVEL && xbox_DpcPending()))
         return;
     if (!t_gate_depth)
         return;
@@ -632,6 +644,14 @@ void xbox_IrqSafePoint(void)
         return;
     }
     irq_run_pending();
+    /* Below DISPATCH, what those routines queued (and anything else waiting)
+     * runs now, as the console runs DPCs the moment the processor drops
+     * below DISPATCH after an interrupt. Left for the raise, the release or
+     * the timer thread, a holder that polls at PASSIVE (a non-blocking recv
+     * loop) kept the gate and its own NIC DPC waited 10-100 ms a packet
+     * batch: downloads fell from MB/s to tens of KB/s. */
+    if (g_current_irql < DISPATCH_LEVEL)
+        dpc_run_here();
 }
 
 /* After a full release: a post that landed between the release's safe point
@@ -1476,6 +1496,19 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
                 | AV_REFRESH_60Hz;
+        /* The console kernel also merges in the user's video settings
+         * (EEPROM XC_VIDEO: widescreen, letterbox, 480p/720p/1080i; the AV
+         * flags share those bits). A title told widescreen by
+         * XGetVideoFlags asks D3D for a widescreen mode, and D3D looks for a
+         * row matching this word: without the bit no row matched, and
+         * device creation failed (Direct3D error 16389, then a NULL device). */
+        {
+            ULONG type = 0, vf = 0, len = 0;
+            if (xbox_ExQueryNonVolatileSetting(XC_VIDEO, &type, &vf, sizeof vf, &len) == STATUS_SUCCESS)
+                *Result |= vf & (XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV_720p
+                                 | XC_VIDEO_FLAGS_HDTV_1080i | XC_VIDEO_FLAGS_HDTV_480p
+                                 | XC_VIDEO_FLAGS_LETTERBOX);
+        }
         break;
 
     case AV_OPTION_QUERY_MODE:
@@ -1933,4 +1966,11 @@ void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4])
         out[3] = 0x0C040800u;   /* L1 D, DTLB 4M, L1 I, no L2 */
         break;
     }
+}
+
+/* Where the Xbox kernel would deliver a suspend APC: PASSIVE_LEVEL, not in
+ * an ISR or DPC. */
+int xbox_IrqlIsPassive(void)
+{
+    return g_current_irql == PASSIVE_LEVEL && !t_in_isr && !t_in_dpc;
 }

@@ -231,3 +231,28 @@ void xbox_HostTimerThreadInit(void)
     }
 #endif
 }
+
+#if defined(__XSDK__)
+#include <stdio.h>
+#include <stdlib.h>
+#include <xsdk/thread.h>
+#endif
+
+void xbox_HostThreadPlace(int role)
+{
+#if defined(__XSDK__)
+    /* Core 0 (hardware threads 0 and 1) for the guest alone: two busy
+     * threads on one core get about half each (xsdk docs/HARDWARE.md,
+     * milestone 26). */
+    static const uint32_t hw[4] = { 0, 2, 4, 5 };
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_XSDK_PLACE");
+        on = !e || atoi(e) != 0;
+    }
+    if (on && role >= 0 && role < 4)
+        xsdk_thread_move(hw[role]);
+#else
+    (void)role;
+#endif
+}

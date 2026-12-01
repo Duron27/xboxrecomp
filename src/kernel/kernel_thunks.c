@@ -24,7 +24,7 @@
 #include <stdarg.h>
 #include <time.h>
 
-extern ptrdiff_t g_xbox_mem_offset;
+#include "xbox_va.h"
 
 /* ============================================================================
  * Thunk Table Storage
@@ -448,9 +448,8 @@ void xbox_kernel_init(void)
     for (ULONG i = 0; i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
         ULONG ordinal;
 
-        if (thunk_base && i < thunk_count && xbox_GetMemoryBase()) {
-            uint32_t entry = *(volatile uint32_t *)
-                ((uintptr_t)(thunk_base + i * 4) + g_xbox_mem_offset);
+        if (thunk_base && i < thunk_count && xbox_MemoryLayoutReady()) {
+            uint32_t entry = xbox_le32((const void *)(XBOX_VA8((thunk_base + i * 4))));
             if (entry == 0) {
                 break;  /* rest of the table is empty */
             }

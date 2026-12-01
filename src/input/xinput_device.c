@@ -13,6 +13,7 @@
 #include "xinput_xbox.h"
 #include "keyboard.h"
 #include "mkb_input.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -242,6 +243,8 @@ static void refresh_controllers_locked(void)
         if (controller) {
             g_pads[slot] = controller;
             g_controller_connected[slot] = TRUE;
+            fprintf(stderr, "  [INPUT] pad %d: %s\n", slot,
+                    SDL_GameControllerName(controller) ? SDL_GameControllerName(controller) : "(unnamed)");
         }
     }
 }
@@ -283,8 +286,9 @@ void xbox_InputInit(void)
     /* Keep the default SIGINT/SIGTERM: SDL would turn them into an SDL_QUIT
      * that nothing reads without a window, and Ctrl-C would stop working. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
-        SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)
+            && SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0)
+        fprintf(stderr, "  [INPUT] SDL game controllers unavailable: %s\n", SDL_GetError());
     SDL_LockJoysticks();
     refresh_controllers_locked();
     SDL_UnlockJoysticks();

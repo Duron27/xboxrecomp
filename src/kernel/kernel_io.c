@@ -324,7 +324,7 @@ NTSTATUS __stdcall xbox_IoInvalidDeviceRequest(PVOID DeviceObject, PVOID Irp)
  * creating a duplicate must collide, and deleting an unknown link must fail.
  * ============================================================================ */
 
-#define XBOX_MAX_SYMLINKS 32
+#define XBOX_MAX_SYMLINKS 256    /* dashboards and homebrew mount every partition of two disks under several names */
 
 typedef struct _XBOX_SYMLINK {
     char link[64];

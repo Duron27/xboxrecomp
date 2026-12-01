@@ -35,6 +35,7 @@
  */
 #if !defined(_WIN32)
 
+#include "../platform/recomp_exit_hook.h"
 #include <SDL.h>
 #include <pthread.h>
 #include <sched.h>
@@ -43,15 +44,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <time.h>
 
 #include "video_player.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
+#include "xbhost_shm.h"
 
-extern ptrdiff_t xbox_GetMemoryOffset(void);
+#include "../kernel/xbox_va.h"
+#include "platform/host_time.h"
 
-#define FB_W 640u
+/* The display width: 640, or 720/768 for the widescreen modes titles
+ * pick when the console says widescreen (AvSetDisplayMode, see
+ * xbox_FramebufferWindowSetMode). The height is always 480. */
+static volatile uint32_t s_fb_w = 640u;
+#define FB_W s_fb_w
 #define FB_H 480u
 
 /* ── Handoff: three slots, one each for writer, reader and the ready frame ── */
@@ -60,7 +72,24 @@ struct fb_slot {
     uint8_t *px;
     size_t   cap;
     uint32_t bpp;
+    uint32_t w, h;                     /* FB_W x FB_H, or the render scale's */
 };
+
+/* The Vulkan back end's frame at its render scale (RECOMP_VK_SCALE), when it
+ * has one for this surface; weak, so a build without Vulkan links. */
+extern int nv2a_vk_hires_frame(uint32_t va, uint32_t pitch, const uint8_t **px,
+                               uint32_t *w, uint32_t *h, uint32_t *bpp)
+    __attribute__((weak));
+#if defined(__XSDK__)
+/* Xbox 360: no window system; the Vulkan back end shows each frame on the
+ * display itself, on the flip's thread (s_display). */
+extern int nv2a_vk_display_frame(const uint8_t *px, uint32_t w, uint32_t h, uint32_t bpp)
+    __attribute__((weak));
+extern int nv2a_vk_display_surface(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h)
+    __attribute__((weak));
+static int s_display;
+void xbox_InputInit(void);
+#endif
 
 /* What the window takes from SDL, and gives back on every way out. */
 #define FBWIN_SDL_SUBSYSTEMS \
@@ -87,6 +116,14 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
+void xbox_FramebufferWindowSetMode(uint32_t width)
+{
+    /* 640, 720 (widescreen 480 modes) or up to 768 (the XDK's 768x480
+     * "widescreen 480i" a few titles and homebrew pick). */
+    if (width >= 640u && width <= 768u && width % 16u == 0)
+        s_fb_w = width;
+}
+
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
 {
     s_fb_va = fb_va;
@@ -94,18 +131,39 @@ void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch)
         s_fb_pitch = pitch;
 }
 
-/* ponytail: the SDL window shows the surface unscaled; 2x2 anti-aliased
- * surfaces (#162) come through at twice the height until it honours this. */
-void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
+/* The surface's supersampling factor: 1, or 2 for a 2x2 anti-aliased surface
+ * (#162) -- a 1280x960 draw surface behind a 640x480 display. Set by the
+ * pushbuffer executor just before each present. */
+static uint32_t s_fb_aa = 1;
+static int s_fb_aa_known;            /* the executor has said, at least once */
+/* The flipped surface's bytes per pixel and horizontal AA factor, from the
+ * executor; 0 until it says. */
+static volatile uint32_t s_fb_bpp_hint, s_fb_sx_hint;
+void xbox_FramebufferWindowSetFormat(uint32_t bpp, uint32_t sx)
+{
+    s_fb_bpp_hint = (bpp == 2 || bpp == 4) ? bpp : 0;
+    s_fb_sx_hint = sx == 2 ? 2 : 1;
+}
+void xbox_FramebufferWindowSetAA(uint32_t sy) { s_fb_aa = sy == 2 ? 2 : 1; s_fb_aa_known = 1; }
 
 /* The window is opened by xbox_HostWindowMain, on the main thread. */
 void xbox_FramebufferWindowStart(void) {}
 
 /* The back slot is filled: make it the ready one. An unshown ready frame is
  * overwritten (dropped), never waited for. */
-static void publish(uint32_t bpp)
+static void publish_wh(uint32_t bpp, uint32_t w, uint32_t h)
 {
     s_slot[s_back].bpp = bpp;          /* only this thread touches s_back */
+    s_slot[s_back].w = w;
+    s_slot[s_back].h = h;
+#if defined(__XSDK__)
+    if (s_display) {
+        if (nv2a_vk_display_frame)
+            nv2a_vk_display_frame(s_slot[s_back].px, w, h, bpp);
+        __atomic_add_fetch(&s_ready_seq, 1, __ATOMIC_RELAXED);
+        return;
+    }
+#endif
     pthread_mutex_lock(&s_lock);
     {
         int t = s_ready;
@@ -127,15 +185,74 @@ static void publish(uint32_t bpp)
     }
 }
 
+#define publish(bpp) publish_wh((bpp), FB_W, FB_H)
+
 static void present_copy(uint32_t fb_va, uint32_t pitch)
 {
     struct fb_slot *s = &s_slot[s_back];
     const uint8_t *src;
-    uint32_t bpp = pitch / FB_W, y;
+    uint32_t sy = s_fb_aa, sx, bpp, y;
     size_t need;
 
-    if (bpp != 2 && bpp != 4)
+    /* An anti-aliased surface is twice as wide as the display (2x1 and 2x2),
+     * and 2x2 twice as tall as well: the pitch gives the width factor, the
+     * executor's hint the height one. Taken as 8 bpp, every flip of the
+     * dashboard's 1280x960 surface was dropped and the window stayed black;
+     * taken as 2x2, Simpsons' 1280x480 (2x1) surface showed as three
+     * squeezed screens, rows read past the bottom of the frame. */
+    /* With the pixel size known, the width factor is whichever the (padded)
+     * pitch holds: 2x when two samples a pixel fit. */
+    if (s_fb_bpp_hint && pitch >= FB_W * s_fb_bpp_hint)
+        sx = (s_fb_bpp_hint == 4 && pitch >= FB_W * 8) ? 8 : s_fb_bpp_hint;
+    else
+        sx = (pitch % FB_W) ? 0 : pitch / FB_W;
+    switch (sx) {
+    case 2: case 4: bpp = sx; sx = 1; break;
+    case 8:         sx = 2; bpp = 4; break;
+    default: {
+        static uint32_t warned;
+        if (warned != pitch) {
+            warned = pitch;
+            fprintf(stderr, "  [FBWIN] can't show a pitch-%u surface on a %u-wide display\n", pitch, FB_W);
+        }
         return;
+    }
+    }
+    if (sx == 2 && !s_fb_aa_known)
+        sy = 2;                         /* no hint yet: the dashboard's 2x2 */
+    if (sx == 1)
+        sy = 1;
+#if defined(__XSDK__)
+    /* The 360: the frame from the GPU's image, guest memory untouched (and
+     * written back first when it isn't). */
+    if (s_display && sx == 1 && bpp == 4 && nv2a_vk_display_surface) {
+        if (nv2a_vk_display_surface(fb_va, pitch, FB_W, FB_H)) {
+            __atomic_add_fetch(&s_ready_seq, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    } else if (s_display && nv2a_vk_display_surface) {
+        nv2a_vk_display_surface(fb_va, pitch, 0, 0);    /* written back, if left */
+    }
+#endif
+    if (sx == 1 && nv2a_vk_hires_frame) {
+        const uint8_t *hp;
+        uint32_t hw, hh, hb;
+        if (nv2a_vk_hires_frame(fb_va, pitch, &hp, &hw, &hh, &hb)
+                && hw % FB_W == 0 && hw <= FB_W * 4 && hh >= FB_H * (hw / FB_W)) {
+            size_t n = (size_t)hw * hh * hb;
+            if (s->cap < n) {
+                uint8_t *p = (uint8_t *)realloc(s->px, n);
+                if (!p)
+                    return;
+                s->px = p;
+                s->cap = n;
+            }
+            /* The frame is the top-left of the surface (it may be taller). */
+            memcpy(s->px, hp, (size_t)hw * hh * hb);
+            publish_wh(hb, hw, FB_H * (hw / FB_W));
+            return;
+        }
+    }
     need = (size_t)FB_W * FB_H * bpp;
     if (s->cap < need) {
         uint8_t *n = (uint8_t *)realloc(s->px, need);
@@ -144,10 +261,25 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
         s->px = n;
         s->cap = need;
     }
-    src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
-    for (y = 0; y < FB_H; y++)
-        memcpy(s->px + (size_t)y * FB_W * bpp, src + (size_t)y * pitch,
-               (size_t)FB_W * bpp);
+    src = (const uint8_t *)(uintptr_t)XBOX_VA8(fb_va);
+    if (sx == 1) {
+        for (y = 0; y < FB_H; y++)
+            memcpy(s->px + (size_t)y * FB_W * bpp, src + (size_t)y * pitch,
+                   (size_t)FB_W * bpp);
+    } else {
+        /* Box filter over the sx x sy samples of each pixel, per channel,
+         * which is what the NV2A's AA resolve does on the way to the
+         * display. */
+        for (y = 0; y < FB_H; y++) {
+            const uint8_t *r0 = src + (size_t)(sy * y) * pitch;
+            const uint8_t *r1 = sy == 2 ? r0 + pitch : r0;
+            uint8_t *d = s->px + (size_t)y * FB_W * 4;
+            uint32_t x, c;
+            for (x = 0; x < FB_W; x++, d += 4, r0 += 8, r1 += 8)
+                for (c = 0; c < 4; c++)
+                    d[c] = (uint8_t)((r0[c] + r0[4 + c] + r1[c] + r1[4 + c] + 2) >> 2);
+        }
+    }
     publish(bpp);
 }
 
@@ -219,6 +351,7 @@ static void *guest_thread(void *arg)
     SDL_Event ev;
 
     (void)arg;
+    xbox_HostThreadPlace(XBOX_THREAD_GUEST);
     s_guest_rc = s_guest_main();
     memset(&ev, 0, sizeof ev);
     ev.type = s_guest_done_event;
@@ -230,15 +363,23 @@ static int start_guest(void)
 {
     pthread_attr_t attr;
     pthread_t th;
+#if defined(__XSDK__)
+    /* Xbox 360: the interpreter keeps guest stacks in guest memory, and
+     * host memory is 512 MB for everything. */
+    size_t stack = 4u << 20;
+#else
     struct rlimit rl;
     size_t stack = 64u << 20;
+#endif
     int rc;
 
+#if !defined(__XSDK__)
     /* At least the main thread's stack (8 MB by default), and generously
      * more: lifted code recurses on the native stack. */
     if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
             && rl.rlim_cur > stack)
         stack = (size_t)rl.rlim_cur;
+#endif
 
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, stack);
@@ -263,10 +404,221 @@ static int start_guest(void)
 
 /* ── The window, on the process main thread ───────────────────────────── */
 
+/* RECOMP_FXAA=1: an edge-smoothing pass over the shown frame (32-bit only),
+ * after FXAA's local contrast test and its blend across the edge, without
+ * the end-of-edge search. It works on the picture the window shows, never
+ * on guest memory, so nothing a title reads back changes. On this thread,
+ * not the guest's. */
+static inline int fxaa_luma(uint32_t c)
+{
+    return (int)(((c >> 16) & 0xFF) * 77 + ((c >> 8) & 0xFF) * 150 + (c & 0xFF) * 29) >> 8;
+}
+
+static inline uint32_t fxaa_mix(uint32_t a, uint32_t b, int t)   /* t of 256 */
+{
+    uint32_t r = 0;
+    int k;
+    for (k = 0; k < 24; k += 8) {
+        int ca = (int)((a >> k) & 0xFF), cb = (int)((b >> k) & 0xFF);
+        r |= (uint32_t)(ca + (((cb - ca) * t) >> 8)) << k;
+    }
+    return r;
+}
+
+static void fxaa(const uint8_t *src, size_t pitch, uint32_t *dst, unsigned w, unsigned h)
+{
+    unsigned x, y;
+    for (y = 0; y < h; y++) {
+        const uint32_t *r = (const uint32_t *)(src + y * pitch);
+        const uint32_t *ru = (const uint32_t *)(src + (y ? y - 1 : y) * pitch);
+        const uint32_t *rd = (const uint32_t *)(src + (y + 1 < h ? y + 1 : y) * pitch);
+        uint32_t *o = dst + (size_t)y * w;
+        for (x = 0; x < w; x++) {
+            unsigned xl = x ? x - 1 : x, xr = x + 1 < w ? x + 1 : x;
+            uint32_t c = r[x];
+            int lc = fxaa_luma(c), ln = fxaa_luma(ru[x]), ls = fxaa_luma(rd[x]);
+            int lw = fxaa_luma(r[xl]), le = fxaa_luma(r[xr]);
+            int mx = lc, mn = lc, range, hz, vt, sub, t;
+            if (ln > mx) mx = ln; if (ls > mx) mx = ls; if (lw > mx) mx = lw; if (le > mx) mx = le;
+            if (ln < mn) mn = ln; if (ls < mn) mn = ls; if (lw < mn) mn = lw; if (le < mn) mn = le;
+            range = mx - mn;
+            if (range < 8 || range * 8 < mx) {           /* FXAA's 1/32, 1/8 thresholds */
+                o[x] = c;
+                continue;
+            }
+            /* Edge direction from the second differences across each axis,
+             * diagonals included as FXAA does. */
+            {
+                int lnw = fxaa_luma(ru[xl]), lne = fxaa_luma(ru[xr]);
+                int lsw = fxaa_luma(rd[xl]), lse = fxaa_luma(rd[xr]);
+                hz = abs(lnw + lsw - 2 * lw) + 2 * abs(ln + ls - 2 * lc) + abs(lne + lse - 2 * le);
+                vt = abs(lnw + lne - 2 * ln) + 2 * abs(lw + le - 2 * lc) + abs(lsw + lse - 2 * ls);
+                /* Subpixel amount: how far the centre is from its 3x3 average. */
+                sub = abs(((2 * (ln + ls + lw + le) + lnw + lne + lsw + lse) / 12) - lc) * 256 / range;
+            }
+            if (sub > 256) sub = 256;
+            t = sub * sub / 256 * 3 / 4;                 /* FXAA's subpix 0.75, squared */
+            if (t < 64) t = 64;                          /* a real edge: at least a quarter */
+            if (hz >= vt) {                              /* horizontal edge: blend vertically */
+                uint32_t n = abs(ln - lc) >= abs(ls - lc) ? ru[x] : rd[x];
+                o[x] = fxaa_mix(c, n, t / 2);
+            } else {
+                uint32_t n = abs(lw - lc) >= abs(le - lc) ? r[xl] : r[xr];
+                o[x] = fxaa_mix(c, n, t / 2);
+            }
+        }
+    }
+}
+
 static int env_on(const char *name)
 {
     const char *e = getenv(name);
     return e && *e && *e != '0';
+}
+
+/* ── Hosted: frames into a front end's window (RECOMP_HOST_SHM) ─────────
+ *
+ * No window here. The guest runs on its pthread as usual; this thread copies
+ * each published frame into the shared file (xbhost_shm.h), turns the host's
+ * key state into key events for the pad stand-in, and exits when the host
+ * asks or goes away. Game controllers are read by this process, as always:
+ * SDL delivers them without a window once background events are allowed. */
+static int host_shm_main(const char *path, int (*guest_main)(void))
+{
+    XbHostShm *shm;
+    uint8_t keys[512];
+    uint64_t shown_seq = 0;
+    pid_t parent = getppid();
+    int fd, fx = env_on("RECOMP_FXAA"), guest_done = 0;
+
+    fd = open(path, O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "  [HOST] cannot open %s; running headless\n", path);
+        return guest_main();
+    }
+    shm = (XbHostShm *)mmap(NULL, XBHOST_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (shm == MAP_FAILED || shm->magic != XBHOST_MAGIC || shm->version != XBHOST_VERSION) {
+        fprintf(stderr, "  [HOST] %s is not a version %u host buffer; running headless\n",
+                path, XBHOST_VERSION);
+        return guest_main();
+    }
+
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (SDL_Init(SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
+        fprintf(stderr, "  [HOST] SDL unavailable (%s); running headless\n", SDL_GetError());
+        return guest_main();
+    }
+    s_guest_done_event = SDL_RegisterEvents(2);
+    s_frame_event = s_guest_done_event + 1;
+    s_guest_main = guest_main;
+    xbox_InputSetMainPump(1);
+    xbox_InputSdlInit();
+    memset(keys, 0, sizeof keys);
+    shm->game_pid = (uint32_t)getpid();
+    /* No window of our own: when the host goes, so do we, at once, even if
+     * it dies without asking (the getppid check below covers a host that
+     * was already gone). */
+    prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+    if (getppid() != parent)
+        recomp_quit(0);
+    s_running = 1;
+    if (!start_guest()) {
+        s_running = 0;
+        xbox_InputSetMainPump(0);
+        return guest_main();
+    }
+    fprintf(stderr, "  [HOST] frames go to %s; no window of our own\n", path);
+
+    while (!guest_done) {
+        SDL_Event ev;
+        uint64_t seq;
+        int sc;
+
+        /* Woken by each frame; the timeout keeps keys and quit responsive. */
+        if (SDL_WaitEventTimeout(&ev, 8)) {
+            do {
+                if (ev.type == s_guest_done_event)
+                    guest_done = 1;
+                else if (ev.type == s_frame_event)
+                    __atomic_store_n(&s_wake_pending, 0, __ATOMIC_RELEASE);
+            } while (SDL_PollEvent(&ev));
+        }
+        if (shm->quit || getppid() != parent)
+            break;
+
+        /* The host's keys, as the events a window would have delivered. */
+        for (sc = 1; sc < 512; sc++) {
+            uint8_t k = shm->keys[sc] ? 1 : 0;
+            if (k == keys[sc])
+                continue;
+            keys[sc] = k;
+            memset(&ev, 0, sizeof ev);
+            ev.type = k ? SDL_KEYDOWN : SDL_KEYUP;
+            ev.key.keysym.scancode = (SDL_Scancode)sc;
+            ev.key.keysym.sym = SDL_GetKeyFromScancode((SDL_Scancode)sc);
+            xbox_InputSdlEvent(&ev);
+        }
+
+        pthread_mutex_lock(&s_lock);
+        seq = s_ready_seq;
+        if (seq != shown_seq) {
+            int t = s_front;
+            s_front = s_ready;
+            s_ready = t;
+        }
+        pthread_mutex_unlock(&s_lock);
+        if (seq == shown_seq)
+            continue;
+        shown_seq = seq;
+
+        {
+            const struct fb_slot *f = &s_slot[s_front];
+            uint32_t w = f->w ? f->w : FB_W, h = f->h ? f->h : FB_H, y, x, slot;
+            uint32_t latest = shm->latest, reading = shm->reading;
+            uint8_t *dst;
+            if (!f->px || w > XBHOST_MAX_W || h > XBHOST_MAX_H)
+                continue;
+            for (slot = 0; slot < XBHOST_SLOTS; slot++)
+                if ((!shm->frame_seq || slot != latest) && slot != reading)
+                    break;
+            if (slot == XBHOST_SLOTS)
+                continue;
+            dst = xbhost_slot(shm, slot);
+            if (f->bpp == 4 && fx && w == FB_W) {
+                fxaa(f->px, (size_t)w * 4, (uint32_t *)dst, w, h);
+            } else if (f->bpp == 4) {
+                memcpy(dst, f->px, (size_t)w * h * 4);
+            } else if (f->bpp == 2) {
+                const uint16_t *s16 = (const uint16_t *)f->px;
+                uint32_t *d32 = (uint32_t *)dst;
+                for (y = 0; y < h; y++)
+                    for (x = 0; x < w; x++) {
+                        uint16_t c = s16[(size_t)y * w + x];
+                        uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+                        d32[(size_t)y * w + x] = ((r << 3 | r >> 2) << 16) |
+                                                 ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+                    }
+            } else {
+                continue;
+            }
+            shm->w[slot] = w;
+            shm->h[slot] = h;
+            snprintf(shm->title, sizeof shm->title, "%s", s_title);
+            __atomic_store_n(&shm->latest, slot, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&shm->frame_seq, 1, __ATOMIC_RELEASE);
+        }
+    }
+
+    __atomic_store_n(&s_running, 0, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&s_in_present, __ATOMIC_SEQ_CST))
+        sched_yield();
+    fprintf(stderr, "  [HOST] %s\n", guest_done ? "guest returned" : "host asked us to quit");
+    fflush(stdout);
+    fflush(stderr);
+    if (!guest_done)
+        recomp_quit(0);
+    return s_guest_rc;
 }
 
 int xbox_HostWindowMain(int (*guest_main)(void))
@@ -274,7 +626,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Window *win;
     SDL_Renderer *ren;
     SDL_Texture *tex = NULL;
-    uint32_t tex_bpp = 0;
+    uint32_t tex_bpp = 0, tex_w = 0, tex_h = 0, fw = FB_W, fh = FB_H;
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
@@ -285,6 +637,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     if (!env_on("RECOMP_FB_WINDOW") || env_on("RECOMP_HEADLESS"))
         return guest_main();
+    e = getenv("RECOMP_HOST_SHM");
+    if (e && *e)
+        return host_shm_main(e, guest_main);
 
     e = getenv("RECOMP_PRESENT_VSYNC");
     vsync = !e || env_on("RECOMP_PRESENT_VSYNC");
@@ -293,6 +648,19 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     if (scale < 1 || scale > 8)
         scale = 2;
 
+#if defined(__XSDK__)
+    /* No windows on the 360: flips go to the display (publish_wh), and the
+     * guest runs on this thread. */
+    if (nv2a_vk_display_frame) {
+        fprintf(stderr, "  [FBWIN] Xbox 360: frames go to the display through Vulkan\n");
+        s_display = 1;
+        s_running = 1;
+        /* The pads (SDL-xenon's xsdk joystick driver): with no window's
+         * SDL_Init, nothing else starts SDL's game controllers. */
+        xbox_InputInit();
+        return guest_main();
+    }
+#endif
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
         fprintf(stderr, "  [FBWIN] SDL video unavailable (%s); running headless\n",
@@ -304,8 +672,15 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     if (env_on("RECOMP_FULLSCREEN"))
         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
+    /* RECOMP_VIDEO_WIDESCREEN=1 tells the title the console is set to 16:9
+     * (kernel_xbox.c, video_flags). A title that honours it renders an
+     * anamorphic 640x480 -- squeezed horizontally -- as it would for a 16:9
+     * TV, so the window shows it stretched to 16:9. A title without 16:9
+     * support ignores the flag and is shown stretched too. */
+    int disp_w = env_on("RECOMP_VIDEO_WIDESCREEN") ? (int)(FB_H * 16u / 9u) : (int)FB_W;
+
     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           (int)FB_W * scale, (int)FB_H * scale,
+                           disp_w * scale, (int)FB_H * scale,
                            window_flags);
     ren = win ? SDL_CreateRenderer(win, -1,
                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
@@ -318,7 +693,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
         return guest_main();
     }
-    SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
+    SDL_RenderSetLogicalSize(ren, disp_w, (int)FB_H);
     {
         SDL_RendererInfo ri;
         if (SDL_GetRendererInfo(ren, &ri) == 0)
@@ -392,34 +767,72 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             shown_seq = seq;
             px = s_slot[s_front].px;
             bpp = s_slot[s_front].bpp;
-            pitch = FB_W * bpp;
+            fw = s_slot[s_front].w ? s_slot[s_front].w : FB_W;
+            fh = s_slot[s_front].h ? s_slot[s_front].h : FB_H;
+            pitch = fw * bpp;
         } else if (!shown_seq && s_fb_va && s_fb_pitch) {
             /* No flip yet: the display surface, as the GDI window reads it. */
             bpp = s_fb_pitch / FB_W;
             pitch = s_fb_pitch;
+            fw = FB_W;
+            fh = FB_H;
             if (bpp == 2 || bpp == 4)
-                px = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+                px = (const uint8_t *)(uintptr_t)XBOX_VA8(s_fb_va);
         }
         if (px) {
-            if (!tex || bpp != tex_bpp) {
+            if (!tex || bpp != tex_bpp || fw != tex_w || fh != tex_h) {
                 if (tex)
                     SDL_DestroyTexture(tex);
                 tex = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
                                                       : SDL_PIXELFORMAT_RGB565,
                                         SDL_TEXTUREACCESS_STREAMING,
-                                        (int)FB_W, (int)FB_H);
+                                        (int)fw, (int)fh);
                 tex_bpp = bpp;
+                tex_w = fw;
+                tex_h = fh;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+                /* A frame above 640x480 is filtered into the window, which
+                 * is usually smaller than it; nearest would alias it again. */
+                if (tex && fw > FB_W)
+                    SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
+#endif
             }
-            if (tex)
-                SDL_UpdateTexture(tex, NULL, px, (int)pitch);
+            if (tex) {
+                static int fx = -1;
+                static uint32_t *fxbuf;
+                if (fx < 0)
+                    fx = env_on("RECOMP_FXAA");
+                if (fx && bpp == 4 && fw == FB_W && (fxbuf || (fxbuf = malloc((size_t)768u * FB_H * 4)))) {
+                    fxaa(px, pitch, fxbuf, FB_W, FB_H);
+                    SDL_UpdateTexture(tex, NULL, fxbuf, (int)FB_W * 4);
+                } else {
+                    SDL_UpdateTexture(tex, NULL, px, (int)pitch);
+                }
+            }
             dirty = 1;
         }
         if (dirty) {
             dirty = 0;
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_RenderClear(ren);
-            if (tex)
-                SDL_RenderCopy(ren, tex, NULL, NULL);
+            if (tex) {
+                /* 640 and 720 wide are anamorphic: the TV stretches them to
+                 * the screen. A wider mode (768x480) is drawn at its own
+                 * shape, centred, with bars at the sides. */
+                int lw, lh;
+                SDL_RenderGetLogicalSize(ren, &lw, &lh);
+                if (FB_W > 720u && lw && lh) {
+                    SDL_Rect d;
+                    d.h = lh;
+                    d.w = (int)((uint64_t)lh * FB_W / FB_H);
+                    if (d.w > lw) d.w = lw;
+                    d.x = (lw - d.w) / 2;
+                    d.y = 0;
+                    SDL_RenderCopy(ren, tex, NULL, &d);
+                } else {
+                    SDL_RenderCopy(ren, tex, NULL, NULL);
+                }
+            }
             SDL_RenderPresent(ren);
         }
 
@@ -459,7 +872,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     else
         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
     if (quit)
-        exit(0);
+        recomp_quit(0);
     return s_guest_rc;
 }
 
