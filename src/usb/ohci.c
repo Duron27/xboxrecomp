@@ -1369,7 +1369,7 @@ void xbox_OhciInit(void)
         if ((unsigned)s_npads > s_ndp)
             s_ndp = (unsigned)s_npads;      /* a port for every pad */
     }
-#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX) && !defined(__XSDK__)
+#if !defined(OHCI_TRAP_WIN32) && !defined(OHCI_TRAP_POSIX) && !defined(__XSDK__) && !defined(__ORBIS__)
     /* No decoder for this host's instructions, so a trapped access could not
      * be answered. Leave the aperture as plain memory -- the title then sees
      * no controller, exactly as with RECOMP_USB unset -- and say so. */
@@ -1393,9 +1393,9 @@ void xbox_OhciInit(void)
      * A failed protect switches the model off rather than leaving it half on:
      * a controller whose registers read as zero out of RAM is exactly the
      * situation this exists to end, and it would look identical. */
-#if defined(__XSDK__)
-    /* Xbox 360: the CPU is interpreted, and it hands every access to an owned
-     * register to xbox_OhciMmioAccess (xbox_MmioOwns); nothing has to fault. */
+#if defined(__XSDK__) || defined(__ORBIS__)
+    /* Xbox 360 / PS4: the CPU is interpreted, and it hands every access to an
+     * owned register to xbox_OhciMmioAccess (xbox_MmioOwns); nothing has to fault. */
     if (0)
 #endif
     {

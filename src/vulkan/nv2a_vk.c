@@ -575,7 +575,7 @@ static int lazy_readback(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_VK_LAZY_READBACK");
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
         on = !(e && e[0] == '0');
 #else
         on = e && e[0] == '1';
@@ -1009,7 +1009,7 @@ static int init_device(void)
         }
         dci.pEnabledFeatures = &use;
     }
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     {
         static const char *const dext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
         dci.enabledExtensionCount = 1;
@@ -3317,14 +3317,14 @@ int nv2a_vk_register(void)
     return 1;
 }
 
-#if defined(__XSDK__)
-/* ---- Xbox 360 display ---------------------------------------------------
+#if defined(__XSDK__) || defined(__ORBIS__)
+/* ---- Console display (Xbox 360 / PS4) -----------------------------------
  *
- * The 360 has no window system: the frame the window presenter would show
- * (fb_present_sdl.c, on this back end's thread after the flip's sync) is drawn
- * here onto a VK_KHR_display surface. vulkan4xenon's swapchain images take no
- * transfers, so the frame is uploaded to an image and drawn with a
- * full-screen triangle, 4:3 centred (pillarboxed) on the 16:9 output. */
+ * Neither console has a desktop window system: the frame the window presenter
+ * would show (fb_present_sdl.c, on this back end's thread after the flip's
+ * sync) is drawn here onto a Vulkan swapchain (VK_KHR_display on Xbox 360,
+ * VideoOut-backed swapchain via vulkan-ps4 on PS4), 4:3 centred (pillarboxed)
+ * on the 16:9 output. */
 static struct {
     int failed, ready;
     VkSurfaceKHR surface;
@@ -3372,11 +3372,14 @@ static const char *const s_disp_fs =
 
 static int disp_init(void)
 {
-    uint32_t dc = 1, mc = 1, i;
+    uint32_t i;
+#if !defined(__ORBIS__)
+    uint32_t dc = 1, mc = 1;
     VkDisplayPropertiesKHR dp;
     VkDisplayModePropertiesKHR mp;
     VkDisplaySurfaceCreateInfoKHR dsci = { VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR };
     VkSurfaceCapabilitiesKHR caps;
+#endif
     VkSwapchainCreateInfoKHR sci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     VkAttachmentDescription ad;
     VkAttachmentReference ar = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
@@ -3394,6 +3397,14 @@ static int disp_init(void)
     VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 
+#if defined(__ORBIS__)
+    /* PS4 (vulkan-ps4): vkCreateSwapchainKHR opens GnmVideoOut directly. */
+    D.surface = VK_NULL_HANDLE;
+    D.ext.width = 1920;
+    D.ext.height = 1080;
+    sci.surface = D.surface;
+    sci.minImageCount = 3;
+#else
     if (vkGetPhysicalDeviceDisplayPropertiesKHR(V.phys, &dc, &dp) != VK_SUCCESS || !dc
             || vkGetDisplayModePropertiesKHR(V.phys, dp.display, &mc, &mp) != VK_SUCCESS || !mc)
         DISP_FAIL("VK_KHR_display query");
@@ -3411,6 +3422,7 @@ static int disp_init(void)
     sci.minImageCount = caps.minImageCount < 2 ? 2 : caps.minImageCount;
     if (caps.maxImageCount && sci.minImageCount > caps.maxImageCount)
         sci.minImageCount = caps.maxImageCount;
+#endif
     sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
     sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     sci.imageExtent = D.ext;
@@ -3674,7 +3686,7 @@ int nv2a_vk_display_surface(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h)
 
 static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp);
 
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
 /* xsdk's _exit closes the presenter, the display and the GPU from whichever
  * thread exits; a frame being presented meanwhile asserts in
  * xsdk_present_begin, and that abort's second _exit froze the console (off

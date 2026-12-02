@@ -18,6 +18,17 @@ if(XSDK AND XELOADER_GLSLANG_LIB)
     endforeach()
     set(glslang_FOUND TRUE)
     set(XELOADER_SPIRV_TOOLS "")
+elseif(PS4 AND PS4_VULKAN_DIR)
+    # PlayStation 4: PS4-OpenGNM/vulkan-ps4 (Vulkan 1.0 ICD over opengnm +
+    # opengnm-psbc) and cross-built glslang (no SPIRV-Tools).
+    add_library(Vulkan::Vulkan INTERFACE IMPORTED)
+    set_target_properties(Vulkan::Vulkan PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${PS4_VULKAN_DIR}/Vulkan-Headers/include"
+        INTERFACE_LINK_LIBRARIES
+            "-Wl,--whole-archive;${PS4_VULKAN_DIR}/vulkan-ps4/libvulkan_ps4.a;${PS4_VULKAN_DIR}/opengnm/libopengnm.a;-Wl,--no-whole-archive;${PS4_VULKAN_DIR}/opengnm-psbc/libpsbc.orbis.a;${PS4_VULKAN_DIR}/vulkan-ps4/src/mesa_stubs.orbis.o;-lSceGnmDriver;-lSceVideoOut")
+    set(Vulkan_FOUND TRUE)
+    find_package(glslang CONFIG QUIET)
+    set(XELOADER_SPIRV_TOOLS "")
 elseif(WIN32)
     # Windows (cmake/build-windows.sh): glslang cross-built without the
     # optimizer, so no SPIRV-Tools; the C++ runtime comes with the toolchain.
@@ -40,6 +51,12 @@ target_include_directories(xbox_nv2a_vk
 target_compile_definitions(xbox_nv2a_vk INTERFACE XBOXRECOMP_HAS_VULKAN=1)
 # glslang is C++: its static archives need the C++ runtime at the final link,
 # which is a C one.
-target_link_libraries(xbox_nv2a_vk PUBLIC
-    Vulkan::Vulkan glslang::glslang glslang::glslang-default-resource-limits
-    ${XELOADER_SPIRV_TOOLS} $<$<NOT:$<PLATFORM_ID:Windows>>:stdc++> $<$<NOT:$<PLATFORM_ID:Windows>>:m>)
+if(PS4)
+    target_link_libraries(xbox_nv2a_vk PUBLIC
+        Vulkan::Vulkan glslang::glslang glslang::glslang-default-resource-limits
+        -lc++ -lc++abi -lunwind -lm)
+else()
+    target_link_libraries(xbox_nv2a_vk PUBLIC
+        Vulkan::Vulkan glslang::glslang glslang::glslang-default-resource-limits
+        ${XELOADER_SPIRV_TOOLS} $<$<NOT:$<PLATFORM_ID:Windows>>:stdc++> $<$<NOT:$<PLATFORM_ID:Windows>>:m>)
+endif()

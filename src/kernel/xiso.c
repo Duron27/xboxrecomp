@@ -555,7 +555,16 @@ struct dirent *xf_readdir(XfDir *d)
         return NULL;
     x = &d->blob->e[d->next++];
     memset(&d->de, 0, sizeof d->de);
+#ifdef __ORBIS__
+    /* OpenOrbis's musl bits/dirent.h names the field d_fileno while dirent.h
+     * defines d_fileno -> d_ino. */
+#ifdef d_fileno
+#undef d_fileno
+#endif
+    d->de.d_fileno = (unsigned int)x->ino;
+#else
     d->de.d_ino  = (ino_t)x->ino;
+#endif
     d->de.d_type = (x->attr & XATTR_DIR) ? DT_DIR : DT_REG;
     snprintf(d->de.d_name, sizeof d->de.d_name, "%s", x->name);
     return &d->de;

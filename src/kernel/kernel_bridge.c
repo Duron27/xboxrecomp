@@ -2163,6 +2163,41 @@ static void bridge_relaunch(uint32_t page)
     relaunch_xsdk(xbe, page);
     return;
 #endif
+#ifdef __ORBIS__
+#ifdef XBOXRECOMP_HAS_VULKAN
+    extern void nv2a_vk_display_stop(void);
+#endif
+    /* PS4: no exec. The page goes to <root>/System/launch_page.bin and the
+     * front end the loader runs inside (Theseus) relaunches itself on the
+     * new image with it, as the 360's XAM launch data does. */
+    {
+        extern void (*recomp_host_relaunch)(const char *xbe, const char *page_file);
+        const char *root = getenv("RECOMP_XBOX_ROOT");
+        char pf[700];
+        FILE *pfh;
+        (void)fd; (void)n; (void)self; (void)tmpl;
+        if (!recomp_host_relaunch || !root) {
+            fprintf(stderr, "  [KERNEL] relaunch: no front end to relaunch %s, exiting instead\n", xbe);
+            return;
+        }
+        snprintf(pf, sizeof pf, "%s/System/launch_page.bin", root);
+        pfh = fopen(pf, "wb");
+        if (!pfh || fwrite(XBOX_TO_NATIVE(page), 1, 0x1000, pfh) != 0x1000) {
+            if (pfh) fclose(pfh);
+            fprintf(stderr, "  [KERNEL] relaunch: can't write %s, exiting instead\n", pf);
+            return;
+        }
+        fclose(pfh);
+        fprintf(stderr, "  [KERNEL] quick reboot into %s (front end relaunch)\n", xbe);
+        fflush(stderr);
+#ifdef XBOXRECOMP_HAS_VULKAN
+        nv2a_vk_display_stop();
+#endif
+        recomp_host_relaunch(xbe, pf);
+        fprintf(stderr, "  [KERNEL] relaunch: front end relaunch failed, exiting instead\n");
+        return;
+    }
+#endif
     fd = mkstemp(tmpl);
     if (fd < 0)
         return;

@@ -80,9 +80,9 @@ struct fb_slot {
 extern int nv2a_vk_hires_frame(uint32_t va, uint32_t pitch, const uint8_t **px,
                                uint32_t *w, uint32_t *h, uint32_t *bpp)
     __attribute__((weak));
-#if defined(__XSDK__)
-/* Xbox 360: no window system; the Vulkan back end shows each frame on the
- * display itself, on the flip's thread (s_display). */
+#if defined(__XSDK__) || defined(__ORBIS__)
+/* Console builds (Xbox 360 / PS4): no window system; the Vulkan back end shows
+ * each frame on the display itself, on the flip's thread (s_display). */
 extern int nv2a_vk_display_frame(const uint8_t *px, uint32_t w, uint32_t h, uint32_t bpp)
     __attribute__((weak));
 extern int nv2a_vk_display_surface(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h)
@@ -156,7 +156,7 @@ static void publish_wh(uint32_t bpp, uint32_t w, uint32_t h)
     s_slot[s_back].bpp = bpp;          /* only this thread touches s_back */
     s_slot[s_back].w = w;
     s_slot[s_back].h = h;
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     if (s_display) {
         if (nv2a_vk_display_frame)
             nv2a_vk_display_frame(s_slot[s_back].px, w, h, bpp);
@@ -222,8 +222,8 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
         sy = 2;                         /* no hint yet: the dashboard's 2x2 */
     if (sx == 1)
         sy = 1;
-#if defined(__XSDK__)
-    /* The 360: the frame from the GPU's image, guest memory untouched (and
+#if defined(__XSDK__) || defined(__ORBIS__)
+    /* Console: the frame from the GPU's image, guest memory untouched (and
      * written back first when it isn't). */
     if (s_display && sx == 1 && bpp == 4 && nv2a_vk_display_surface) {
         if (nv2a_vk_display_surface(fb_va, pitch, FB_W, FB_H)) {
@@ -363,9 +363,8 @@ static int start_guest(void)
 {
     pthread_attr_t attr;
     pthread_t th;
-#if defined(__XSDK__)
-    /* Xbox 360: the interpreter keeps guest stacks in guest memory, and
-     * host memory is 512 MB for everything. */
+#if defined(__XSDK__) || defined(__ORBIS__)
+    /* Console: the interpreter keeps guest stacks in guest memory. */
     size_t stack = 4u << 20;
 #else
     struct rlimit rl;
@@ -373,7 +372,7 @@ static int start_guest(void)
 #endif
     int rc;
 
-#if !defined(__XSDK__)
+#if !defined(__XSDK__) && !defined(__ORBIS__)
     /* At least the main thread's stack (8 MB by default), and generously
      * more: lifted code recurses on the native stack. */
     if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
@@ -648,11 +647,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     if (scale < 1 || scale > 8)
         scale = 2;
 
-#if defined(__XSDK__)
-    /* No windows on the 360: flips go to the display (publish_wh), and the
+#if defined(__XSDK__) || defined(__ORBIS__)
+    /* No windows on console: flips go to the display (publish_wh), and the
      * guest runs on this thread. */
     if (nv2a_vk_display_frame) {
-        fprintf(stderr, "  [FBWIN] Xbox 360: frames go to the display through Vulkan\n");
+        fprintf(stderr, "  [FBWIN] Console: frames go to the display through Vulkan\n");
         s_display = 1;
         s_running = 1;
         /* The pads (SDL-xenon's xsdk joystick driver): with no window's

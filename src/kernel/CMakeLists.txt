@@ -49,8 +49,8 @@ if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
-elseif(XSDK)
-    # Xbox 360: the crypto is in-tree (kernel_crypto.c).
+elseif(XSDK OR PS4)
+    # Xbox 360 / PS4: the crypto is in-tree (kernel_crypto.c).
     target_link_libraries(xbox_kernel PUBLIC platform)
 else()
     # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.

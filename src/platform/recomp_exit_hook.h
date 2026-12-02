@@ -33,6 +33,11 @@ void recomp_quit(int code);
 /* atexit + at_quick_exit: runs on a normal exit and on recomp_quit. */
 int recomp_at_exit(void (*fn)(void));
 
+/* Set by a front end that hosts the loader in its own process (see
+ * recomp_exit_hook.c); recomp_quit and the quick reboot call them. */
+extern void (*recomp_host_return)(int code);
+extern void (*recomp_host_relaunch)(const char *xbe, const char *page_file);
+
 #ifdef __cplusplus
 }
 #endif

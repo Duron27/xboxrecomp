@@ -42,8 +42,47 @@
 #include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#elif defined(__XSDK__)
-/* Xbox 360 (xsdk): no sysinfo, rlimits or memfd; see the __XSDK__ cases. */
+#elif defined(__XSDK__) || defined(__ORBIS__)
+/* Xbox 360 (xsdk) / PS4 (OpenOrbis): no sysinfo, rlimits or memfd. */
+#if defined(__ORBIS__)
+/* OpenOrbis libc++ calls __cxa_thread_atexit_impl for thread_local destructors,
+ * which OpenOrbis's musl libc omits. Back it with a pthread TLS key so destructors
+ * run cleanly on thread exit. */
+typedef struct orbis_tls_dtor {
+    void (*fn)(void *);
+    void *obj;
+    struct orbis_tls_dtor *next;
+} orbis_tls_dtor;
+static pthread_key_t s_orbis_tls_key;
+static pthread_once_t s_orbis_tls_once = PTHREAD_ONCE_INIT;
+static void orbis_tls_run_dtors(void *head)
+{
+    orbis_tls_dtor *n = (orbis_tls_dtor *)head;
+    while (n) {
+        orbis_tls_dtor *next = n->next;
+        if (n->fn) n->fn(n->obj);
+        free(n);
+        n = next;
+    }
+}
+static void orbis_tls_init_key(void)
+{
+    pthread_key_create(&s_orbis_tls_key, orbis_tls_run_dtors);
+}
+__attribute__((weak))
+int __cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_symbol)
+{
+    (void)dso_symbol;
+    pthread_once(&s_orbis_tls_once, orbis_tls_init_key);
+    orbis_tls_dtor *node = (orbis_tls_dtor *)malloc(sizeof(*node));
+    if (!node) return -1;
+    node->fn = dtor;
+    node->obj = obj;
+    node->next = (orbis_tls_dtor *)pthread_getspecific(s_orbis_tls_key);
+    pthread_setspecific(s_orbis_tls_key, node);
+    return 0;
+}
+#endif
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -619,7 +658,7 @@ void w32_handle_set_path(HANDLE h, const char *host_path)
  * there, -1 on failure; *after is the limit in force, read back. */
 int w32_raise_fd_limit(unsigned long long *before, unsigned long long *after)
 {
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     /* No per-process descriptor limit to raise. */
     if (before) *before = 0;
     if (after)  *after  = 0;
@@ -2215,8 +2254,8 @@ static int anon_map_fd(const char *name)
     int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (fd >= 0) shm_unlink(shm_name);
     return fd;
-#elif defined(__XSDK__)
-    /* xsdk maps anonymous memory only: no file-backed mappings. */
+#elif defined(__XSDK__) || defined(__ORBIS__)
+    /* xsdk / OpenOrbis map anonymous memory only: no memfd_create. */
     (void)name;
     errno = ENOSYS;
     return -1;
@@ -2422,9 +2461,8 @@ BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX b)
     b->ullAvailPhys     = avail;
     b->ullTotalPageFile = b->ullTotalPhys + (ULONGLONG)swap.xsu_total;
     b->ullAvailPageFile = b->ullAvailPhys + (ULONGLONG)swap.xsu_avail;
-#elif defined(__XSDK__)
-    /* The 360's 512 MB, shared with the GPU; what is free is not asked of
-     * the kernel here. Titles only use this to size caches. */
+#elif defined(__XSDK__) || defined(__ORBIS__)
+    /* Console builds have no Linux sysinfo(2). Titles only use this to size caches. */
     b->ullTotalPhys     = 512ull << 20;
     b->ullAvailPhys     = 128ull << 20;
     b->ullTotalPageFile = b->ullTotalPhys;
@@ -2521,7 +2559,7 @@ BOOL SystemTimeToFileTime(const SYSTEMTIME *st, LPFILETIME ft)
     tm.tm_hour = st->wHour;
     tm.tm_min  = st->wMinute;
     tm.tm_sec  = st->wSecond;
-#if defined(__XSDK__)
+#if defined(__XSDK__) || defined(__ORBIS__)
     /* No timegm: days from the civil date (H. Hinnant's algorithm). */
     time_t t;
     {

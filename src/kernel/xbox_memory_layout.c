@@ -2346,8 +2346,8 @@ static LONG CALLBACK watch_veh(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#if defined(__XSDK__)
-/* Xbox 360: no signals, so no write trap (RECOMP_WATCH stays off). */
+#if defined(__XSDK__) || defined(__ORBIS__)
+/* Xbox 360 / PS4: no signals, so no write trap (RECOMP_WATCH stays off). */
 static int watch_posix_arm(void) { return 0; }
 #elif !defined(_WIN32)
 /* POSIX: no single-step from a signal handler on arm64, so the trap is
@@ -2988,9 +2988,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             if (span > XBOX_CONTIG_BASE)
                 span = XBOX_CONTIG_BASE;
             span -= NATIVE_FLOOR;
-            void *r = mmap(want, span, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
-                           | MAP_FIXED_NOREPLACE, -1, 0);
+            int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+            mflags |= MAP_NORESERVE;
+#endif
+#ifdef MAP_FIXED_NOREPLACE
+            mflags |= MAP_FIXED_NOREPLACE;
+#endif
+            void *r = mmap(want, span, PROT_NONE, mflags, -1, 0);
             if (r != want) {
                 fprintf(stderr, "xbox_MemoryLayoutInit: native: cannot reserve"
                         " guest 0x%08X..0xFFFFFFFF at its own address (%s)\n",

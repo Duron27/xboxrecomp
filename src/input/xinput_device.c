@@ -262,6 +262,7 @@ static SDL_GameController *controller_for_port_locked(DWORD port)
     return g_controller_connected[port] ? controller : NULL;
 }
 
+#ifndef __ORBIS__
 /* Whether any controller is open: SDL must stay up for it at shutdown. */
 int xbox_InputAnyOpen(void)
 {
@@ -280,6 +281,133 @@ int xbox_InputAnyOpen(void)
     SDL_UnlockJoysticks();
     return any;
 }
+#endif
+
+#ifdef __ORBIS__
+/* PlayStation 4: the OpenOrbis SDL2 (2.0.9) joystick driver lists the
+ * DualShock 4 but never updates its state, so the pads are read straight
+ * from libScePad: port n is the n-th signed-in user's standard pad. */
+#include <orbis/Pad.h>
+#include <orbis/UserService.h>
+
+static int32_t s_ps4_pad[XBOX_MAX_CONTROLLERS] = { -1, -1, -1, -1 };
+static int s_ps4_pads_init;
+
+static void ps4_pads_open(void)
+{
+    OrbisUserServiceLoginUserIdList users;
+    int k = 0;
+    if (s_ps4_pads_init)
+        return;
+    s_ps4_pads_init = 1;
+    scePadInit();
+    memset(&users, 0xFF, sizeof users);
+    if (sceUserServiceGetLoginUserIdList(&users) != 0) {
+        int32_t u = -1;
+        if (sceUserServiceGetInitialUser(&u) == 0)
+            users.userId[0] = u;
+    }
+    for (int i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS && k < XBOX_MAX_CONTROLLERS; i++) {
+        int32_t h;
+        if (users.userId[i] == -1)
+            continue;
+        h = scePadGetHandle(users.userId[i], 0, 0);
+        if (h < 0)
+            h = scePadOpen(users.userId[i], 0, 0, NULL);
+        fprintf(stderr, "  [INPUT] PS4 pad %d: user %d handle %08x\n", k,
+                (int)users.userId[i], (unsigned)h);
+        if (h >= 0)
+            s_ps4_pad[k++] = h;
+    }
+}
+
+static int ps4_pad_read(DWORD port, OrbisPadData *d)
+{
+    ps4_pads_open();
+    if (port >= XBOX_MAX_CONTROLLERS || s_ps4_pad[port] < 0)
+        return 0;
+    memset(d, 0, sizeof *d);
+    return scePadReadState(s_ps4_pad[port], d) == 0 && d->connected;
+}
+
+/* 0..255, 128 centred -> SHORT; up is negative on the pad, positive on the Xbox. */
+static SHORT ps4_axis(uint8_t v, int invert)
+{
+    int s = (int)v * 257 - 32768;
+    if (invert)
+        s = -1 - s;
+    return (SHORT)(s < -32768 ? -32768 : s > 32767 ? 32767 : s);
+}
+
+void xbox_InputInit(void)
+{
+    ps4_pads_open();
+}
+
+int xbox_InputAnyOpen(void)
+{
+    OrbisPadData d;
+    for (DWORD i = 0; i < XBOX_MAX_CONTROLLERS; i++)
+        if (ps4_pad_read(i, &d))
+            return 1;
+    return 0;
+}
+
+DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
+    OrbisPadData d;
+    WORD btn = 0;
+    if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!ps4_pad_read(dwPort, &d)) {
+        if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
+            return ERROR_SUCCESS;
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    memset(pState, 0, sizeof(XBOX_INPUT_STATE));
+    pState->dwPacketNumber = ++g_packet[dwPort];
+    if (d.buttons & ORBIS_PAD_BUTTON_UP)       btn |= XBOX_GAMEPAD_DPAD_UP;
+    if (d.buttons & ORBIS_PAD_BUTTON_DOWN)     btn |= XBOX_GAMEPAD_DPAD_DOWN;
+    if (d.buttons & ORBIS_PAD_BUTTON_LEFT)     btn |= XBOX_GAMEPAD_DPAD_LEFT;
+    if (d.buttons & ORBIS_PAD_BUTTON_RIGHT)    btn |= XBOX_GAMEPAD_DPAD_RIGHT;
+    if (d.buttons & ORBIS_PAD_BUTTON_OPTIONS)  btn |= XBOX_GAMEPAD_START;
+    if (d.buttons & ORBIS_PAD_BUTTON_TOUCH_PAD) btn |= XBOX_GAMEPAD_BACK;
+    if (d.buttons & ORBIS_PAD_BUTTON_L3)       btn |= XBOX_GAMEPAD_LEFT_THUMB;
+    if (d.buttons & ORBIS_PAD_BUTTON_R3)       btn |= XBOX_GAMEPAD_RIGHT_THUMB;
+    pState->Gamepad.wButtons = btn;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] = (d.buttons & ORBIS_PAD_BUTTON_CROSS) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] = (d.buttons & ORBIS_PAD_BUTTON_CIRCLE) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] = (d.buttons & ORBIS_PAD_BUTTON_SQUARE) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] = (d.buttons & ORBIS_PAD_BUTTON_TRIANGLE) ? 255 : 0;
+    /* Black and White sit where SDL puts them: L1 and R1. */
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] = (d.buttons & ORBIS_PAD_BUTTON_L1) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] = (d.buttons & ORBIS_PAD_BUTTON_R1) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = d.analogButtons.l2;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = d.analogButtons.r2;
+    pState->Gamepad.sThumbLX = ps4_axis(d.leftStick.x, 0);
+    pState->Gamepad.sThumbLY = ps4_axis(d.leftStick.y, 1);
+    pState->Gamepad.sThumbRX = ps4_axis(d.rightStick.x, 0);
+    pState->Gamepad.sThumbRY = ps4_axis(d.rightStick.y, 1);
+    if (dwPort == 0)
+        keyboard_merge(pState);
+    return ERROR_SUCCESS;
+}
+
+DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+{
+    OrbisPadVibeParam v;
+    if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    ps4_pads_open();
+    if (s_ps4_pad[dwPort] < 0)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    v.lgMotor = (uint8_t)(pVibration->wLeftMotorSpeed >> 8);
+    v.smMotor = (uint8_t)(pVibration->wRightMotorSpeed >> 8);
+    scePadSetVibration(s_ps4_pad[dwPort], &v);
+    return ERROR_SUCCESS;
+}
+
+#else /* !__ORBIS__ */
 
 void xbox_InputInit(void)
 {
@@ -377,6 +505,7 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
     SDL_UnlockJoysticks();
     return ERROR_SUCCESS;
 }
+#endif /* __ORBIS__ */
 
 BOOL xbox_InputIsConnected(DWORD dwPort)
 {
