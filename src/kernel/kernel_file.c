@@ -46,6 +46,7 @@ static int fnmatch_nocase(const char *pattern, const char *name)
 #endif
 }
 #include <sched.h>
+#include "xiso.h"
 #endif
 
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
@@ -1357,7 +1358,7 @@ int xbox_host_parent_exists(const xbox_host_char *host_path)
         return 0;
     memcpy(dir, host_path, (size_t)(cut - host_path));
     dir[cut - host_path] = '\0';
-    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    return xf_stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static NTSTATUS errno_to_status(int e)
@@ -1371,6 +1372,7 @@ static NTSTATUS errno_to_status(int e)
         case ENOMEM:  return STATUS_NO_MEMORY;
         case EMFILE:
         case ENFILE:  return STATUS_TOO_MANY_OPENED_FILES;
+        case EROFS:   return STATUS_ACCESS_DENIED;   /* a write on the disc image */
         default:      return STATUS_UNSUCCESSFUL;
     }
 }
@@ -1470,7 +1472,7 @@ static void share_add(HANDLE h, int fd, unsigned acc, unsigned share, int writer
 {
     struct stat st;
     int i;
-    if (!acc || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    if (!acc || xf_fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return;
     share_lock();
     for (i = 0; i < SHARE_SLOTS; i++)
@@ -1508,7 +1510,7 @@ static off_t share_read_limit(HANDLE h, int fd)
     struct stat st;
     off_t lim = -1;
     int i;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    if (xf_fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return -1;
     share_lock();
     for (i = 0; i < SHARE_SLOTS; i++) {
@@ -1525,7 +1527,7 @@ static off_t share_read_limit(HANDLE h, int fd)
 static NTSTATUS share_check_path(const char *host_path, unsigned acc, unsigned share)
 {
     struct stat st;
-    if (!acc || stat(host_path, &st) != 0 || !S_ISREG(st.st_mode))
+    if (!acc || xf_stat(host_path, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
     if (share_allows(st.st_dev, st.st_ino, acc, share))
         return 0;
@@ -1551,7 +1553,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
     struct stat pre_st;
-    int existed = stat(host_path, &pre_st) == 0;
+    int existed = xf_stat(host_path, &pre_st) == 0;
     if (!(CreateOptions & XBOX_FILE_DIRECTORY_FILE)) {
         NTSTATUS sv = share_check_path(host_path, share_acc, share_mode);
         if (sv) {
@@ -1576,7 +1578,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
      * otherwise take a different branch per host. */
     if (CreateOptions & XBOX_FILE_NON_DIRECTORY_FILE) {
         struct stat st;
-        if (stat(host_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (xf_stat(host_path, &st) == 0 && S_ISDIR(st.st_mode)) {
             XBOX_TRACE(XBOX_LOG_FILE,
                        "NtCreateFile: %s is a directory, refused for "
                        "FILE_NON_DIRECTORY_FILE", host_path);
@@ -1595,7 +1597,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
      * directory holding the image answers that. */
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         struct stat st;
-        if (stat(host_path, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (xf_stat(host_path, &st) == 0 && S_ISREG(st.st_mode)) {
             char *slash = strrchr(host_path, '/');
             if (slash && slash != host_path) {
                 cache_volume = xbox_is_cache_partition_image(slash + 1);
@@ -1609,16 +1611,16 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             mkdir(host_path, 0755);   /* EEXIST is fine */
-        fd = open(host_path, O_RDONLY | O_DIRECTORY);
+        fd = xf_open(host_path, O_RDONLY | O_DIRECTORY);
     } else {
         int flags = posix_open_flags(DesiredAccess, CreateDisposition);
         struct stat st;
         int defer = disposition_overwrites(CreateDisposition)
-                 && stat(host_path, &st) == 0 && S_ISREG(st.st_mode)
+                 && xf_stat(host_path, &st) == 0 && S_ISREG(st.st_mode)
                  && st.st_size > 0;
         if (defer)
             flags &= ~O_TRUNC;
-        fd = open(host_path, flags, 0644);
+        fd = xf_open(host_path, flags, 0644);
         if (fd >= 0 && fd < FATX_PENDING_MAX)
             s_overwrite_pending[fd] = (unsigned char)defer;
         else if (fd >= 0 && defer && ftruncate(fd, 0) != 0) {
@@ -1639,7 +1641,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
          * FAILED line: it read win32 err=0 on every POSIX failure. */
         g_xbox_last_file_error = no_dir ? 3u
                                : e == ENOENT ? 2u
-                               : (e == EACCES || e == EPERM) ? 5u
+                               : (e == EACCES || e == EPERM || e == EROFS) ? 5u
                                : e == EEXIST ? 80u
                                : (e == EMFILE || e == ENFILE) ? 4u : 0u;
         /* Not the title's fault, and easy to mistake for a missing file:
@@ -1694,12 +1696,12 @@ NTSTATUS __stdcall xbox_NtReadFile(
 
     overwrite_settle(fd);
     if (ByteOffset && ByteOffset->QuadPart >= 0)
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+        xf_lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
     {
         off_t lim = share_read_limit(FileHandle, fd);
         if (lim >= 0) {
-            off_t pos = lseek(fd, 0, SEEK_CUR);
+            off_t pos = xf_lseek(fd, 0, SEEK_CUR);
             if (pos >= lim) Length = 0;
             else if ((off_t)Length > lim - pos) Length = (ULONG)(lim - pos);
             if (!Length) {
@@ -1709,7 +1711,7 @@ NTSTATUS __stdcall xbox_NtReadFile(
             }
         }
     }
-    ssize_t n = read(fd, Buffer, Length);
+    ssize_t n = xf_read(fd, Buffer, Length);
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1744,7 +1746,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
 
     overwrite_settle(fd);
     if (ByteOffset && ByteOffset->QuadPart >= 0)
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+        xf_lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
 
     ssize_t n = write(fd, Buffer, Length);
     if (n < 0) {
@@ -1813,7 +1815,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         /* Not for a position query: XAPI SetEndOfFile makes one before it
          * sets the end of file, and a pending overwrite must survive it. */
         overwrite_settle(fd);
-        if (fstat(fd, &st) != 0)
+        if (xf_fstat(fd, &st) != 0)
             return STATUS_UNSUCCESSFUL;
     }
 
@@ -1842,7 +1844,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
         }
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            off_t pos = lseek(fd, 0, SEEK_CUR);
+            off_t pos = xf_lseek(fd, 0, SEEK_CUR);
             if (pos < 0) return STATUS_UNSUCCESSFUL;
             info->CurrentByteOffset.QuadPart = pos;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -1905,7 +1907,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
     switch (FileInformationClass) {
         case XboxFilePositionInformation: {
             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
-            if (lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
+            if (xf_lseek(fd, (off_t)info->CurrentByteOffset.QuadPart, SEEK_SET) < 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
@@ -1943,7 +1945,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 return STATUS_ACCESS_DENIED;
             }
             overwrite_settle(fd);
-            if (fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size
+            if (xf_fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size
                     && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
                 return STATUS_UNSUCCESSFUL;
             IoStatusBlock->Status = STATUS_SUCCESS;
@@ -2035,7 +2037,7 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
     }
 
     if (strcmp(src, dst) != 0) {
-        if (!ReplaceIfExists && stat(dst, &st) == 0)
+        if (!ReplaceIfExists && xf_stat(dst, &st) == 0)
             return STATUS_OBJECT_NAME_COLLISION;
         if (rename(src, dst) != 0) {
             int e = errno;
@@ -2116,7 +2118,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
         return STATUS_INVALID_PARAMETER;
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
-    if (stat(host_path, &st) != 0) {
+    if (xf_stat(host_path, &st) != 0) {
         /* NT tells the two misses apart, and titles branch on it: a missing
          * parent folder is OBJECT_PATH_NOT_FOUND (win32 3), only a missing
          * leaf is OBJECT_NAME_NOT_FOUND (win32 2). Conker's mkdir -p
@@ -2132,7 +2134,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
         slash = strrchr(parent, '/');
         if (slash && slash != parent) {
             *slash = '\0';
-            if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode))
+            if (xf_stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode))
                 return STATUS_OBJECT_PATH_NOT_FOUND;
         }
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -2152,7 +2154,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
 #define MAX_DIR_CONTEXTS 64
 typedef struct {
     HANDLE handle;
-    DIR*   dir;
+    XfDir* dir;
     char   pattern[64];
 } DIR_CONTEXT;
 
@@ -2172,7 +2174,7 @@ void xbox_dir_context_drop(HANDLE FileHandle)
     for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
         if (s_dir_contexts[i].handle == FileHandle) {
             if (s_dir_contexts[i].dir)
-                closedir(s_dir_contexts[i].dir);
+                xf_closedir(s_dir_contexts[i].dir);
             s_dir_contexts[i].dir = NULL;
             s_dir_contexts[i].handle = NULL;
         }
@@ -2211,10 +2213,10 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     }
 
     if (RestartScan || ctx->dir == NULL) {
-        if (ctx->dir) { closedir(ctx->dir); ctx->dir = NULL; }
+        if (ctx->dir) { xf_closedir(ctx->dir); ctx->dir = NULL; }
         const char* dpath = w32_handle_path(FileHandle);
         if (!dpath) { LeaveCriticalSection(&s_dir_cs); return STATUS_UNSUCCESSFUL; }
-        ctx->dir = opendir(dpath);
+        ctx->dir = xf_opendir(dpath);
         if (!ctx->dir) {
             LeaveCriticalSection(&s_dir_cs);
             IoStatusBlock->Status = STATUS_NO_MORE_FILES;
@@ -2235,9 +2237,9 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     const char* dpath = w32_handle_path(FileHandle);
     struct stat st;
     for (;;) {
-        de = readdir(ctx->dir);
+        de = xf_readdir(ctx->dir);
         if (!de) {
-            closedir(ctx->dir);
+            xf_closedir(ctx->dir);
             ctx->dir = NULL;
             ctx->handle = NULL;
             LeaveCriticalSection(&s_dir_cs);
@@ -2252,7 +2254,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
 
     char full[MAX_PATH];
     snprintf(full, sizeof(full), "%s/%s", dpath ? dpath : ".", de->d_name);
-    if (stat(full, &st) != 0)
+    if (xf_stat(full, &st) != 0)
         memset(&st, 0, sizeof(st));
     LeaveCriticalSection(&s_dir_cs);
 

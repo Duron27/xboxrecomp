@@ -37,6 +37,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include "../platform/win_shim/win_posix.h"   /* clock_gettime */
+#endif
 
 #include "../d3d/d3d8_swizzle.h"
 
@@ -1548,13 +1551,13 @@ static int get_zsurf(uint32_t va, uint32_t w, uint32_t h, uint32_t sc)
     end_pass();
     {
         /* A new depth buffer reads as far (the CPU path's 3.4e38). */
-        VkClearDepthStencilValue far = { 1.0f, 0 };
+        VkClearDepthStencilValue far_z = { 1.0f, 0 };   /* not `far`: a windows.h macro */
         VkImageSubresourceRange r = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
                                       0, 1, 0, 1 };
         barrier(z->img, r.aspectMask, VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdClearDepthStencilImage(V.cmd, z->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    &far, 1, &r);
+                                    &far_z, 1, &r);
         barrier(z->img, r.aspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1631,7 +1634,8 @@ static int flush_overlapping(uint32_t va, uint32_t bytes)
 
 /* ---- textures ---------------------------------------------------------- */
 
-static uint64_t hash_bytes(const uint8_t *p, size_t n)
+/* The multiply-chain hash: one dependent 64-bit multiply per 8 bytes. */
+static uint64_t hash_bytes_mul(const uint8_t *p, size_t n)
 {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ n, v;
     size_t i;
@@ -1643,6 +1647,81 @@ static uint64_t hash_bytes(const uint8_t *p, size_t n)
     for (; i < n; i++)
         h = (h ^ p[i]) * 0x100000001B3ull;
     return h;
+}
+
+/* Fletcher-style, four independent 32-bit lanes of sums and sums of sums:
+ * adds only, no dependent chain longer than one add per 16 bytes. The hashes
+ * only tell "changed since last time" within one run (nothing keeps them), and
+ * a sum of sums sees any change of a word as well as words moved within a
+ * lane. On the Xenon a 64-bit multiply is slow and the multiply chain above
+ * costs ~9 ms a frame in Morrowind's menu (texture hash ~350 + surface hash
+ * ~195 ms per 60 frames, console log 2026-12-01). RECOMP_HASH_BENCH=1 compares. */
+static uint64_t hash_bytes_fl(const uint8_t *p, size_t n)
+{
+    uint32_t a0 = (uint32_t)n, a1 = 0x9E3779B9u, a2 = 0x7F4A7C15u, a3 = 0x85EBCA6Bu;
+    uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, w[4];
+    size_t i = 0;
+    /* The Xenon is in order and its own prefetcher does little: a plain loop
+     * waits out each 128-byte line's miss (~400 MB/s on 4 MB). dcbt 1 KB ahead. */
+    for (; i + 128 <= n; i += 128) {
+        size_t j;
+        __builtin_prefetch(p + i + 1024);
+        for (j = 0; j < 128; j += 16) {
+            memcpy(w, p + i + j, 16);
+            a0 += w[0]; b0 += a0;
+            a1 += w[1]; b1 += a1;
+            a2 += w[2]; b2 += a2;
+            a3 += w[3]; b3 += a3;
+        }
+    }
+    for (; i + 16 <= n; i += 16) {
+        memcpy(w, p + i, 16);
+        a0 += w[0]; b0 += a0;
+        a1 += w[1]; b1 += a1;
+        a2 += w[2]; b2 += a2;
+        a3 += w[3]; b3 += a3;
+    }
+    for (; i < n; i++) {
+        a0 += p[i]; b0 += a0;
+    }
+    return ((uint64_t)(a0 ^ (a1 << 7 | a1 >> 25) ^ (a2 << 13 | a2 >> 19) ^ (a3 << 21 | a3 >> 11)) << 32)
+         ^ (uint64_t)(b0 + (b1 << 3 | b1 >> 29) + (b2 << 11 | b2 >> 21) + (b3 << 17 | b3 >> 15));
+}
+
+static uint64_t hash_bytes(const uint8_t *p, size_t n)
+{
+#if defined(__XSDK__)
+    return hash_bytes_fl(p, n);
+#else
+    (void)hash_bytes_fl;
+    return hash_bytes_mul(p, n);
+#endif
+}
+
+/* RECOMP_HASH_BENCH=1: once, time both hashes over 4 MB (the console's cost) */
+static void hash_bench_once(void)
+{
+    static int done;
+    const char *e;
+    uint8_t *buf;
+    double t0, t1, t2;
+    uint64_t h1 = 0, h2 = 0;
+    int r;
+    if (done) return;
+    done = 1;
+    e = getenv("RECOMP_HASH_BENCH");
+    if (!e || !atoi(e)) return;
+    buf = malloc(4u << 20);
+    if (!buf) return;
+    for (r = 0; r < (4 << 20); r++) buf[r] = (uint8_t)(r * 2654435761u >> 13);
+    t0 = vt_now();
+    for (r = 0; r < 8; r++) h1 ^= hash_bytes_mul(buf, 4u << 20);
+    t1 = vt_now();
+    for (r = 0; r < 8; r++) h2 ^= hash_bytes_fl(buf, 4u << 20);
+    t2 = vt_now();
+    fprintf(stderr, "[hash-bench] 4 MB: multiply chain %.2f ms, fletcher lanes %.2f ms (%llx %llx)\n",
+            (t1 - t0) * 1e3 / 8, (t2 - t1) * 1e3 / 8, (unsigned long long)h1, (unsigned long long)h2);
+    free(buf);
 }
 
 /* A texture that is one of the surfaces drawn here -- same memory, pitch and
@@ -2080,6 +2159,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
     }
     if (!flush_overlapping(t->offset, bytes))
         return V.white_view;
+    hash_bench_once();
     {
         VT0K(VT_TEXHASH);
         h = hash_bytes(guest(t->offset), bytes);
@@ -3592,7 +3672,42 @@ int nv2a_vk_display_surface(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h)
     return r;
 }
 
+static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp);
+
+#if defined(__XSDK__)
+/* xsdk's _exit closes the presenter, the display and the GPU from whichever
+ * thread exits; a frame being presented meanwhile asserts in
+ * xsdk_present_begin, and that abort's second _exit froze the console (off
+ * the network until powered off, 2026-12-01). nv2a_vk_display_stop, before
+ * an exit, waits out the frame in flight and keeps further ones out. A flag,
+ * not a pthread mutex: <pthread.h> brings unistd's sync() into this file.
+ * Only the exit ever contends, so a busy frame is skipped, not waited for. */
+static int s_disp_busy;
 static int display_frame(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp)
+{
+    int r;
+    if (__atomic_exchange_n(&s_disp_busy, 1, __ATOMIC_ACQUIRE))
+        return 0;
+    r = display_frame_now(px, gs, w, h, bpp);
+    __atomic_store_n(&s_disp_busy, 0, __ATOMIC_RELEASE);
+    return r;
+}
+void nv2a_vk_display_stop(void)
+{
+    while (__atomic_exchange_n(&s_disp_busy, 1, __ATOMIC_ACQUIRE))
+        ;                               /* held until the title ends */
+}
+#else
+static int display_frame(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp)
+{
+    return display_frame_now(px, gs, w, h, bpp);
+}
+void nv2a_vk_display_stop(void)
+{
+}
+#endif
+
+static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp)
 {
     uint32_t idx, i;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };

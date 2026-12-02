@@ -3552,10 +3552,41 @@ static struct {
     void (*job)(int k, int n);              /* set: run this, not rows */
 } s_pool;
 
+#if defined(__XSDK__)
+/* <xsdk/thread.h> clashes with the Win32 types here; the one call it needs: */
+extern long xsdk_thread_move(uint32_t hardware_thread);
+/* The 360's pool: an xsdk thread runs on its creator's hardware thread, so
+ * workers started by the GPU thread would share hw2 with it and add nothing.
+ * RECOMP_XSDK_POOL_HW=3,1 (the default) puts them on the GPU core's sibling
+ * and on core 0's second thread, which the guest leaves idle while it waits
+ * for the GPU; one worker per entry. */
+static int xsdk_pool_hw(int k)
+{
+    static int list[6], count = -1;
+    if (count < 0) {
+        const char *g = getenv("RECOMP_XSDK_POOL_HW");
+        if (!g) g = "3,1";
+        count = 0;
+        while (*g && count < 6) {
+            char *end;
+            long v = strtol(g, &end, 10);
+            if (end == g) break;
+            if (v >= 0 && v <= 5) list[count++] = (int)v;
+            g = *end ? end + 1 : end;
+        }
+    }
+    return k < 0 ? count : count ? list[k % count] : -1;
+}
+#endif
+
 static void *raster_worker(void *arg)
 {
     int k = (int)(intptr_t)arg;
     unsigned long seen = 0;
+#if defined(__XSDK__)
+    if (xsdk_pool_hw(k) >= 0)
+        xsdk_thread_move((uint32_t)xsdk_pool_hw(k));
+#endif
     for (;;) {
         pthread_mutex_lock(&s_pool.lock);
         while (s_pool.generation == seen)
@@ -3589,6 +3620,10 @@ static int raster_pool_size(void)
         /* Same policy as the Windows branch: leave a few cores for the title
          * and the host unless the variable says otherwise. */
         n = e ? atoi(e) : (int)(cpus > 0 ? cpus : 1) - 4;
+#if defined(__XSDK__)
+        if (!e)
+            n = 1 + xsdk_pool_hw(-1);
+#endif
         if (n < 1) n = 1;
         if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
         s_pool.n = n;
@@ -4032,7 +4067,18 @@ static int batch_uses_program(void)
     return (s_gpu.xf_mode & 3) == 2 && !no_vsh;
 }
 
+static int transform_vertex_(uint32_t index, Nv2aVshOutput *out);
+/* Every vertex the CPU transforms (fixed function or a program on the CPU),
+ * timed under RECOMP_GPU_PROF: "xform" in the [GPU] prof line. */
 static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+{
+    uint64_t t = PROF_T0();
+    int ok = transform_vertex_(index, out);
+    if (t) { PROF_ADD(NV2A_PROF_XFORM, t); g_nv2a_prof[NV2A_PROF_XFORM_N]++; }
+    return ok;
+}
+
+static int transform_vertex_(uint32_t index, Nv2aVshOutput *out)
 {
     float in[NV2A_VSH_INPUTS][4];
     uint32_t a;
@@ -4087,7 +4133,7 @@ static void xf_set_viewport(void)
 
 /* Unique vertices of the batch being transformed (positions in s_gpu.idx
  * and s_xf), for xf_transform_job; entry 0 is done before the job runs. */
-#define NV_XF_MT_MIN 512
+#define NV_XF_MT_MIN 256
 static uint32_t *s_xf_uniq;
 static uint32_t s_xf_nu;
 static volatile int s_xf_failed;
@@ -4287,7 +4333,17 @@ static void raster_batch_program(void)
             return;                                    /* no program loaded */
         s_xf_nu = nu;
         s_xf_failed = 0;
-        if (nu >= NV_XF_MT_MIN && batch_uses_program() && !nv2a_vsh_cxt_write())
+        /* Fixed function too: ffp_vertex reads only the batch's state (its
+         * lazily read env switches settle to the same value on any thread).
+         * On the 360 it was 40% of the GPU thread in Morrowind's exteriors,
+         * one core shading every vertex. RECOMP_FFP_MT=0 keeps it serial. */
+        static int ffp_mt = -1;
+        if (ffp_mt < 0) {
+            const char *e = getenv("RECOMP_FFP_MT");
+            ffp_mt = !e || atoi(e) != 0;
+        }
+        if (nu >= NV_XF_MT_MIN
+                && (batch_uses_program() ? !nv2a_vsh_cxt_write() : ffp_mt))
             pool_run(xf_transform_job);
         else
             xf_transform_job(0, 1);
@@ -6244,10 +6300,11 @@ void nv2a_pb_exec_report(void)
         uint64_t now_ns = xbox_HostNowNs();
         if (last_ns && now_ns > last_ns) {
             double span = (double)(now_ns - last_ns) / 100.0;   /* percent */
-            fprintf(stderr, "[GPU] prof: walk %.1f%% (vsh on CPU %.1f%%, draw %.1f%%, present sync %.1f%%, flip %.1f%%) of %.2f s\n",
+            fprintf(stderr, "[GPU] prof: walk %.1f%% (vsh on CPU %.1f%%, draw %.1f%%, present sync %.1f%%, flip %.1f%%, xform %.1f%% for %llu vertices) of %.2f s\n",
                     g_nv2a_prof[NV2A_PROF_WALK] / span, g_nv2a_prof[NV2A_PROF_VSH] / span,
                     g_nv2a_prof[NV2A_PROF_DRAW] / span, g_nv2a_prof[NV2A_PROF_PRESENT] / span,
-                    g_nv2a_prof[NV2A_PROF_FLIP] / span, (now_ns - last_ns) / 1e9);
+                    g_nv2a_prof[NV2A_PROF_FLIP] / span, g_nv2a_prof[NV2A_PROF_XFORM] / span,
+                    (unsigned long long)g_nv2a_prof[NV2A_PROF_XFORM_N], (now_ns - last_ns) / 1e9);
         }
         memset(g_nv2a_prof, 0, sizeof g_nv2a_prof);
         last_ns = now_ns;

@@ -161,7 +161,7 @@ typedef struct {
 
 /* RECOMP_GPU_PROF=1: where the GPU thread's time goes, nanoseconds summed,
  * printed with each [GPU] report (nv2a_pb_exec.c). */
-enum { NV2A_PROF_WALK, NV2A_PROF_VSH, NV2A_PROF_DRAW, NV2A_PROF_PRESENT, NV2A_PROF_FLIP, NV2A_PROF_N };
+enum { NV2A_PROF_WALK, NV2A_PROF_VSH, NV2A_PROF_DRAW, NV2A_PROF_PRESENT, NV2A_PROF_FLIP, NV2A_PROF_XFORM, NV2A_PROF_XFORM_N, NV2A_PROF_N };
 extern uint64_t g_nv2a_prof[NV2A_PROF_N];
 int nv2a_prof_on(void);
 

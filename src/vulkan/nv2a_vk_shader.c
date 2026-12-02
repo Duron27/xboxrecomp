@@ -559,9 +559,13 @@ char *nv2a_vk_gen_fragment(const Nv2aVkShaderKey *k)
          * perspective-correct -- not z/w, linear across the screen, as the
          * rasteriser would. A title's z is w times a constant there, so the
          * linear form put a large triangle's middle (a floor, a counter)
-         * at the wrong depth against small ones: hands through the counter. */
+         * at the wrong depth against small ones: hands through the counter.
+         * 1/w <= 0 is behind the eye, clipped before any fragment: the far
+         * plane stands in. Not gl_FragCoord.z, which the 360's shader
+         * compiler (xost) refuses: its pixel parameters hold no depth, and
+         * every W-buffer draw (Morrowind's world) was dropped. */
         emit(&b, "    gl_FragDepth = v_lin.w > 0.0 ? clamp(v_lin.z / v_lin.w, 0.0, 1.0)\n"
-                 "                                 : gl_FragCoord.z;\n");
+                 "                                 : 1.0;\n");
 
     if (!k->has_rc) {
         if (k->tex0) {

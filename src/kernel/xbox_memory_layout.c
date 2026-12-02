@@ -1943,10 +1943,29 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 static DWORD WINAPI pfb_ack_thread(LPVOID param)
 {
     volatile uint32_t *r = (volatile uint32_t *)((char *)param + NV2A_ACK_PFB_FLUSH);
+#ifdef __XSDK__
+    /* The 360 kernel's shortest sleep is a clock tick, ~2 ms (xsdk
+     * docs/HARDWARE.md), not 20 us: every kickoff waited that long, and
+     * Morrowind's level load (a kickoff per record) sat on its loading
+     * screen for minutes. So after a flush the thread polls without
+     * sleeping for FLUSH_HOT_NS, while kickoffs keep coming, and only
+     * sleeps once they stop. */
+    const uint64_t FLUSH_HOT_NS = 5000000u;
+    uint64_t hot_until = 0;
+#endif
 
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
-        if (xbox_le32((const void *)r) & 0x00010000u)
+        if (xbox_le32((const void *)r) & 0x00010000u) {
             xbox_atomic_and32(r, ~0x00010000u);
+#ifdef __XSDK__
+            hot_until = xbox_HostNowNs() + FLUSH_HOT_NS;
+#endif
+        }
+#ifdef __XSDK__
+        if (hot_until && xbox_HostNowNs() < hot_until)
+            continue;
+        hot_until = 0;
+#endif
         xbox_HostSleepNs(20000);   /* not the timer thread's wakeable sleep: that would eat its wake-ups */
     }
     return 0;

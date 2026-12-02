@@ -17,6 +17,7 @@
 
 #include "win32_compat.h"
 #include "host_time.h"
+#include "kernel/xiso.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -550,7 +551,8 @@ static void obj_release(w32_object *o)
     if (InterlockedDecrement(&o->refcount) > 0)
         return;
     if (o->kind == K_FILE) {
-        if (o->fd >= 0) close(o->fd);
+        /* Before close: the fd number may come straight back for a host file. */
+        if (o->fd >= 0) { xf_forget(o->fd); close(o->fd); }
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
@@ -1969,7 +1971,7 @@ BOOL ReadFile(HANDLE h, LPVOID buf, DWORD len, LPDWORD nread, void *overlapped)
     (void)overlapped;
     int fd = w32_handle_fd(h);
     if (fd < 0) { if (nread) *nread = 0; SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
-    ssize_t n = read(fd, buf, len);
+    ssize_t n = xf_read(fd, buf, len);
     if (n < 0)  { if (nread) *nread = 0; SetLastError(ERROR_GEN_FAILURE);    return FALSE; }
     if (nread)  *nread = (DWORD)n;
     return TRUE;
@@ -1991,7 +1993,7 @@ DWORD GetFileSize(HANDLE h, LPDWORD high)
     int fd = w32_handle_fd(h);
     if (fd < 0) return INVALID_FILE_SIZE;
     struct stat st;
-    if (fstat(fd, &st) != 0) return INVALID_FILE_SIZE;
+    if (xf_fstat(fd, &st) != 0) return INVALID_FILE_SIZE;
     if (high) *high = (DWORD)(((uint64_t)st.st_size >> 32) & 0xFFFFFFFFu);
     return (DWORD)(st.st_size & 0xFFFFFFFFu);
 }
@@ -2001,7 +2003,7 @@ BOOL GetFileSizeEx(HANDLE h, PLARGE_INTEGER size)
     int fd = w32_handle_fd(h);
     if (fd < 0 || !size) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st;
-    if (fstat(fd, &st) != 0) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
+    if (xf_fstat(fd, &st) != 0) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
     size->QuadPart = (LONGLONG)st.st_size;
     return TRUE;
 }

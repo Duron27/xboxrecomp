@@ -720,6 +720,7 @@ int xbox_path_device_for_host(const char *host, char *out, size_t n)
 #include <fcntl.h>
 #include <dirent.h>
 #include <strings.h>
+#include "xiso.h"
 
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
@@ -783,7 +784,7 @@ static void fold_case(char *path, size_t keep)
         char cand[256];
         int exact = 0, folded = 0;
         size_t len;
-        DIR *d;
+        XfDir *d;
         struct dirent *e;
         char parent_end;
 
@@ -793,7 +794,7 @@ static void fold_case(char *path, size_t keep)
 
         parent_end = comp[-1];
         comp[-1] = '\0';
-        d = opendir(comp == path + 1 ? "/" : path);
+        d = xf_opendir(comp == path + 1 ? "/" : path);
         comp[-1] = parent_end;
 
         /* `comp` is left alone until the directory has been read. Folding it
@@ -801,7 +802,7 @@ static void fold_case(char *path, size_t keep)
          * spelling this loop just wrote rather than the one the caller asked
          * for, so an exact match after a case-insensitive one would never be
          * seen. */
-        while (d && (e = readdir(d)) != NULL) {
+        while (d && (e = xf_readdir(d)) != NULL) {
             if (strcmp(e->d_name, comp) == 0) {
                 exact = 1;                        /* as asked: nothing to do */
                 break;
@@ -813,7 +814,7 @@ static void fold_case(char *path, size_t keep)
             }
         }
         if (d)
-            closedir(d);
+            xf_closedir(d);
         if (!exact && folded)
             memcpy(comp, cand, len);              /* case differs, length does not */
 
@@ -928,7 +929,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
             snprintf(in_save, sizeof(in_save), "%s/%s", s_save_dir, names[k]);
             snprintf(in_game, sizeof(in_game), "%s/%s", s_game_dir, names[k]);
             s_user_in_game[k] = !(ov && ov[0]) && stat(in_save, &sa) != 0
-                             && stat(in_game, &sg) == 0 && S_ISDIR(sg.st_mode);
+                             && xf_stat(in_game, &sg) == 0 && S_ISDIR(sg.st_mode);
             if (s_user_in_game[k])
                 xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
                          "%s: saves found here and not in the save dir; kept "
@@ -1048,13 +1049,13 @@ static BOOL hdd_translate(const char *xbox_path, const char *rest, const path_ru
     join_folded(out, n, root, rest);
     if (r->to_save == 3 && lstat(out, &st) != 0) {
         join_folded(game, sizeof game, s_game_dir, rest);
-        if (lstat(game, &st) == 0) {
+        if (xf_stat(game, &st) == 0) {
             snprintf(out, n, "%s", game);
         } else {
             char *slash = strrchr(game, '/');
             if (slash && slash > game + strlen(s_game_dir)) {
                 *slash = '\0';
-                if (stat(game, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (xf_stat(game, &st) == 0 && S_ISDIR(st.st_mode)) {
                     char parent[MAX_PATH];
                     snprintf(parent, sizeof parent, "%s", out);
                     if ((slash = strrchr(parent, '/')) != NULL) {

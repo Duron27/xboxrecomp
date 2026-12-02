@@ -11,4 +11,7 @@
  * rasteriser stays), when there is no usable Vulkan device. */
 int nv2a_vk_register(void);
 
+/* Before exiting the title: wait out the frame being shown, show no more. */
+void nv2a_vk_display_stop(void);
+
 #endif

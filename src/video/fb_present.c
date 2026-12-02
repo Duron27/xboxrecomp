@@ -661,6 +661,14 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     return 0;
 }
 
+/* A loader handing its boot sequence over (xbeloader): on Windows the window
+ * is this file's own thread, started at the title's first display mode, so
+ * the guest simply runs on the calling thread. */
+int xbox_HostWindowMain(int (*guest_main)(void))
+{
+    return guest_main();
+}
+
 void xbox_FramebufferWindowStart(void)
 {
     HANDLE th;

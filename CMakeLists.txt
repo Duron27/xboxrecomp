@@ -33,6 +33,11 @@ add_compile_definitions(
 option(XBOXRECOMP_GUEST_TABLE "Guest memory through the address table (Xbox 360 model)" OFF)
 if(XBOXRECOMP_GUEST_TABLE)
     add_compile_definitions(XBOX_GUEST_TABLE=1)
+    if(WIN32)
+        # The table model's host blocks come from mmap: a VirtualAlloc
+        # stand-in, force-included (src/platform/win_shim/win_mman.h).
+        add_compile_options("$<$<COMPILE_LANGUAGE:C>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win_shim/win_mman.h>")
+    endif()
 endif()
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic

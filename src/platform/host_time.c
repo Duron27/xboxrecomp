@@ -250,6 +250,41 @@ void xbox_HostThreadPlace(int role)
         const char *e = getenv("RECOMP_XSDK_PLACE");
         on = !e || atoi(e) != 0;
     }
+    /* RECOMP_XSDK_GUEST_HW=0,3,1: the title's threads go round these
+     * hardware threads in creation order instead of all on 0. Guest code
+     * still runs one thread at a time (the JIT lock, interp_cpu.c), but a
+     * thread's kernel calls run outside it: Morrowind's loader shared
+     * thread 0 with a thread freeing a huge array (a million heap-lock
+     * kernel calls a second) and crawled. */
+    if (on && role == XBOX_THREAD_GUEST) {
+        static uint32_t list[6], count = (uint32_t)-1, next;
+        static __thread int placed;     /* a guest thread is placed once */
+        if (placed)
+            return;
+        placed = 1;
+        if (count == (uint32_t)-1) {
+            const char *g = getenv("RECOMP_XSDK_GUEST_HW");
+            count = 0;
+            while (g && *g && count < 6) {
+                char *end;
+                long v = strtol(g, &end, 10);
+                if (end == g)
+                    break;
+                if (v >= 0 && v <= 5)
+                    list[count++] = (uint32_t)v;
+                g = *end ? end + 1 : end;
+            }
+            if (count)
+                fprintf(stderr, "  [KERNEL] guest threads spread over %u hardware"
+                                " threads (RECOMP_XSDK_GUEST_HW=%s)\n",
+                        (unsigned)count, getenv("RECOMP_XSDK_GUEST_HW"));
+        }
+        if (count) {
+            uint32_t i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+            xsdk_thread_move(list[i % count]);
+            return;
+        }
+    }
     if (on && role >= 0 && role < 4)
         xsdk_thread_move(hw[role]);
 #else

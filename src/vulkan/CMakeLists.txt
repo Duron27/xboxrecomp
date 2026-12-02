@@ -18,6 +18,11 @@ if(XSDK AND XELOADER_GLSLANG_LIB)
     endforeach()
     set(glslang_FOUND TRUE)
     set(XELOADER_SPIRV_TOOLS "")
+elseif(WIN32)
+    # Windows (cmake/build-windows.sh): glslang cross-built without the
+    # optimizer, so no SPIRV-Tools; the C++ runtime comes with the toolchain.
+    find_package(glslang CONFIG QUIET)
+    set(XELOADER_SPIRV_TOOLS "")
 else()
     find_package(glslang CONFIG QUIET)
     set(XELOADER_SPIRV_TOOLS SPIRV-Tools-opt SPIRV-Tools)
@@ -37,4 +42,4 @@ target_compile_definitions(xbox_nv2a_vk INTERFACE XBOXRECOMP_HAS_VULKAN=1)
 # which is a C one.
 target_link_libraries(xbox_nv2a_vk PUBLIC
     Vulkan::Vulkan glslang::glslang glslang::glslang-default-resource-limits
-    ${XELOADER_SPIRV_TOOLS} stdc++ m)
+    ${XELOADER_SPIRV_TOOLS} $<$<NOT:$<PLATFORM_ID:Windows>>:stdc++> $<$<NOT:$<PLATFORM_ID:Windows>>:m>)

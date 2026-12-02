@@ -53,6 +53,10 @@
 #include <dirent.h>
 #include <strings.h>
 #include <unistd.h>
+#include "xiso.h"
+#else
+#include <windows.h>
+#include <tlhelp32.h>   /* the quick reboot stops this process's threads */
 #endif
 
 /* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
@@ -2013,6 +2017,86 @@ static void bridge_ExQueryNonVolatileSetting(void)
     g_eax = (uint32_t)st;
 }
 
+#ifdef __XSDK__
+/* Xbox 360: no exec, so the quick reboot is XAM relaunching this same XEX
+ * (xsdk_launch). The new XBE's path and the launch data page go along as
+ * XAM launch data, at most 1020 bytes: the page is 4 KB but mostly zeros
+ * (Morrowind writes its path and "New game started"), so only its non-zero
+ * spans are sent. Layout, decoded by xbeloader main.c (xsdk_take_relaunch):
+ *   "XBLP", u16 path length, path,
+ *   then spans { u16 offset, u16 length, bytes }, ended by offset 0xFFFF. */
+int xsdk_launch(const char *path, const void *data, size_t size_bytes);
+extern const char *const ExLoadedImageName;
+#ifdef XBOXRECOMP_HAS_VULKAN
+void nv2a_vk_display_stop(void);
+#endif
+
+static void relaunch_park(int sig)
+{
+    (void)sig;
+    for (;;)
+        sleep(1000);
+}
+
+static void relaunch_xsdk(const char *xbe, uint32_t page)
+{
+    uint8_t out[1020];
+    const uint8_t *pg = (const uint8_t *)XBOX_TO_NATIVE(page);
+    size_t len = strlen(xbe), o = 0;
+    uint32_t at = 0;
+    const char *own = ExLoadedImageName ? strrchr(ExLoadedImageName, '\\') : NULL;
+    char self[300];
+
+    if (len > 600 || !own) {
+        fprintf(stderr, "  [KERNEL] relaunch: path too long or no image name, exiting instead\n");
+        return;
+    }
+    memcpy(out, "XBLP", 4);
+    out[4] = (uint8_t)(len >> 8);
+    out[5] = (uint8_t)len;
+    memcpy(out + 6, xbe, len);
+    o = 6 + len;
+    while (at < 0x1000) {
+        uint32_t end, gap;
+        if (!pg[at]) { at++; continue; }
+        /* A span runs until 8 zero bytes in a row. */
+        end = at;
+        gap = 0;
+        while (end < 0x1000 && gap < 8) {
+            gap = pg[end] ? 0 : gap + 1;
+            end++;
+        }
+        end -= gap;
+        if (o + 4 + (end - at) + 2 > sizeof out) {
+            fprintf(stderr, "  [KERNEL] relaunch: launch page too full for XAM's"
+                            " launch data, exiting instead\n");
+            return;
+        }
+        out[o++] = (uint8_t)(at >> 8); out[o++] = (uint8_t)at;
+        out[o++] = (uint8_t)((end - at) >> 8); out[o++] = (uint8_t)(end - at);
+        memcpy(out + o, pg + at, end - at);
+        o += end - at;
+        at = end;
+    }
+    out[o++] = 0xFF;
+    out[o++] = 0xFF;
+    snprintf(self, sizeof self, "game:%s", own);
+    fprintf(stderr, "  [KERNEL] quick reboot into %s (relaunching %s, %u bytes of launch data)\n",
+            xbe, self, (unsigned)o);
+    fflush(stderr);
+    fflush(stdout);
+    /* As the timed exit (xbeloader main.c): xsdk's exit closes the
+     * presenter, display and GPU under the other threads; one that asserts
+     * after that must not reach a second _exit, which froze the console. */
+    signal(SIGABRT, relaunch_park);
+#ifdef XBOXRECOMP_HAS_VULKAN
+    nv2a_vk_display_stop();
+#endif
+    xsdk_launch(self, out, o);
+    fprintf(stderr, "  [KERNEL] relaunch: xsdk_launch(%s) failed, exiting instead\n", self);
+}
+#endif
+
 /* A quick reboot into another image, done the way the console does it.
  *
  * XLaunchNewImage writes the launch data page -- the image to boot as
@@ -2032,7 +2116,7 @@ static void bridge_relaunch(uint32_t page)
     char path[600], name[600], xbe[4096], self[4096], tmpl[] = "/tmp/xbe-launch-XXXXXX";
     const char *file;
     uint32_t i;
-    DIR *d;
+    XfDir *d;   /* the game dir may be a disc image (xiso.h) */
     struct dirent *e;
     int fd;
     ssize_t n;
@@ -2058,18 +2142,27 @@ static void bridge_relaunch(uint32_t page)
     /* The disc is case-insensitive; the host directory is not. Only the last
      * component is matched -- every title seen launches from the root. */
     xbe[0] = 0;
-    if (!strchr(name, '/') && (d = opendir(dir)) != NULL) {
-        while ((e = readdir(d)) != NULL)
+    if (!strchr(name, '/') && (d = xf_opendir(dir)) != NULL) {
+        while ((e = xf_readdir(d)) != NULL)
             if (!strcasecmp(e->d_name, name)) {
+#ifdef __XSDK__
+                snprintf(xbe, sizeof xbe, "%s\\%s", dir, e->d_name);   /* hdd:\... */
+#else
                 snprintf(xbe, sizeof xbe, "%s/%s", dir, e->d_name);
+#endif
                 break;
             }
-        closedir(d);
+        xf_closedir(d);
     }
     if (!xbe[0]) {
         fprintf(stderr, "  [KERNEL] relaunch: %s not found in %s, exiting instead\n", name, dir);
         return;
     }
+#ifdef __XSDK__
+    (void)fd; (void)n; (void)self; (void)tmpl;
+    relaunch_xsdk(xbe, page);
+    return;
+#endif
     fd = mkstemp(tmpl);
     if (fd < 0)
         return;
@@ -2106,7 +2199,106 @@ static void bridge_relaunch(uint32_t page)
     unsetenv("RECOMP_LAUNCH_PAGE");
     remove(tmpl);
 #else
-    (void)page;
+    /* Windows (xbeloader.exe): the same quick reboot, as a new process of
+     * this loader that this one waits for and whose exit code it ends with
+     * (there is no exec). */
+    const char *dir = getenv("RECOMP_RELAUNCH");
+    char path[600], name[600], xbe[4096], self[4096], tmpdir[MAX_PATH], tmpf[MAX_PATH], cmd[9000];
+    const char *file;
+    uint32_t i;
+    WIN32_FIND_DATAA fd;
+    HANDLE fh;
+    FILE *f;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    DWORD code = 0;
+
+    if (!dir || !*dir || !page)
+        return;
+    for (i = 0; i < sizeof(path) - 1; i++) {
+        uint8_t c = xbox_rd8(page + 8 + i);
+        if (!c) break;
+        path[i] = (char)c;
+    }
+    path[i] = 0;
+    if (_strnicmp(path, "\\Device\\CdRom0", 14) != 0) {
+        fprintf(stderr, "  [KERNEL] relaunch: '%s' is not on the disc, exiting instead\n", path);
+        return;
+    }
+    file = strchr(path, ';');
+    file = file ? file + 1 : path + 14;
+    while (*file == '\\') file++;
+    snprintf(name, sizeof name, "%s", file);
+    if (strchr(name, '\\') || strchr(name, '/'))
+        return;
+    /* FindFirstFile matches ignoring case, as the disc does. */
+    snprintf(xbe, sizeof xbe, "%s\\%s", dir, name);
+    fh = FindFirstFileA(xbe, &fd);
+    if (fh == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "  [KERNEL] relaunch: %s not found in %s, exiting instead\n", name, dir);
+        return;
+    }
+    FindClose(fh);
+    snprintf(xbe, sizeof xbe, "%s\\%s", dir, fd.cFileName);
+    if (!GetTempPathA(sizeof tmpdir, tmpdir) || !GetTempFileNameA(tmpdir, "xbl", 0, tmpf))
+        return;
+    if (!(f = fopen(tmpf, "wb")))
+        return;
+    fwrite(XBOX_TO_NATIVE(page), 1, 0x1000, f);
+    fclose(f);
+    if (!GetModuleFileNameA(NULL, self, sizeof self))
+        return;
+    _putenv_s("RECOMP_LAUNCH_PAGE", tmpf);
+    {
+        const char *nx = getenv("RECOMP_PAD_SCRIPT_NEXT");
+        if (nx) _putenv_s("RECOMP_PAD_SCRIPT", nx); else _putenv_s("RECOMP_PAD_SCRIPT", "");
+        _putenv_s("RECOMP_PAD_SCRIPT_NEXT", "");
+    }
+    snprintf(cmd, sizeof cmd, "\"%s\" --game-dir \"%s\" \"%s\"", self, dir, xbe);
+    fprintf(stderr, "  [KERNEL] quick reboot into %s\n", xbe);
+    fflush(stderr);
+    fflush(stdout);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessA(self, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "  [KERNEL] relaunch: CreateProcess failed (%lu), exiting instead\n",
+                (unsigned long)GetLastError());
+        _putenv_s("RECOMP_LAUNCH_PAGE", "");
+        remove(tmpf);
+        return;
+    }
+    /* This process is done: hide its window and stop every other thread
+     * (guest threads, the window, audio) so only the new image runs. */
+    {
+        HWND w;
+        while ((w = FindWindowA("XboxRecompFramebuffer", NULL)) != NULL) {
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(w, &wpid);
+            if (wpid != GetCurrentProcessId())
+                break;
+            ShowWindow(w, SW_HIDE);
+            break;
+        }
+    }
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te;
+        te.dwSize = sizeof te;
+        if (snap != INVALID_HANDLE_VALUE && Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == GetCurrentProcessId()
+                    && te.th32ThreadID != GetCurrentThreadId()) {
+                    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                    if (th) { SuspendThread(th); CloseHandle(th); }
+                }
+                te.dwSize = sizeof te;
+            } while (Thread32Next(snap, &te));
+        }
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    ExitProcess(code);
 #endif
 }
 
@@ -3781,11 +3973,7 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
      * vblank clock stopped with it. Spun on for the first 2 ms: the DPC
      * reads the status back a few instructions after the FIFO write. */
     start = kernel_clock_ms();
-    {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        start_us = ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
-    }
+    start_us = (long long)(xbox_HostNowNs() / 1000);
     answered_seen = 0;
     while (!(answered_seen = nv2a_rd(NV2A_PGRAPH_FIFO) != 0)) {
         long long el = kernel_clock_ms() - start;
@@ -3801,10 +3989,8 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
          * for the title's ISR and DPC. */
         static long long t0, waited, maxw;
         static unsigned n;
-        struct timespec ts;
         long long now, el;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        now = ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;      /* us */
+        now = (long long)(xbox_HostNowNs() / 1000);      /* us */
         el = now - start_us;
         if (!t0) t0 = now;
         n++;
@@ -5474,7 +5660,16 @@ static void bridge_NtReadFile(void)
     /* What a read actually delivered. A decoder that rejects its input cannot
      * say whether the bytes were wrong or the read was, and the two look
      * identical from inside the title -- the first bytes settle it. */
-    {
+    /* RECOMP_READ_LOG=1 only: a line and an fflush per read cost more than
+     * the read on the 360, where stderr is a file on the disk and a UDP
+     * packet -- Morrowind's main thread spent ~3/4 of its loading screen in
+     * NtReadFile, reading its 4 KB chunks (15,000 lines in a few minutes). */
+    static int read_log = -1;
+    if (read_log < 0) {
+        const char *e = getenv("RECOMP_READ_LOG");
+        read_log = e && *e == '1';
+    }
+    if (read_log) {
         const uint8_t *p = (const uint8_t *)XBOX_TO_NATIVE(buffer_va);
         uint32_t got = (uint32_t)ios.Information;
         /* The offset matters as much as the length. A title streaming a pack

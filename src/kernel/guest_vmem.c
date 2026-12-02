@@ -1,7 +1,9 @@
 #include "guest_vmem.h"
 #include "xbox_memory_layout.h"
 #include "xbox_va.h"
-#include <sys/mman.h>
+#ifndef _WIN32
+#include <sys/mman.h>   /* the table model only (below) */
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>

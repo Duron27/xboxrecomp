@@ -533,8 +533,22 @@ DWORD_PTR xbox_GuestCpuMask(void)
 void xbox_GuestThreadPin(const char *role)
 {
     static int announced, failed;
-    DWORD_PTR mask = xbox_GuestCpuMask();
+    DWORD_PTR mask;
     int core = 0;
+
+#ifdef __XSDK__
+    /* The 360 has no affinity masks here: a title's worker thread, made by
+     * CreateThread, was left where service threads go (hardware thread 5,
+     * beside the timer, the GPU acks, audio and USB) -- Morrowind's
+     * loading-time teardown thread ran there. Place it as a guest thread
+     * (thread 0, or RECOMP_XSDK_GUEST_HW's list), once per thread. */
+    {
+        xbox_HostThreadPlace(XBOX_THREAD_GUEST);
+        (void)role; (void)announced; (void)failed; (void)mask; (void)core;
+        return;
+    }
+#endif
+    mask = xbox_GuestCpuMask();
 
     if (!mask)
         return;

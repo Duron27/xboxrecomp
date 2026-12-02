@@ -22,6 +22,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include "platform/host_time.h"
 
 /* Reading this needs no lock. Each entry is written only by the window's
  * thread and read only by the game's poll, one byte at a time, and a press
@@ -67,14 +68,12 @@ static double env_num(const char *name, double def)
 static int mouse_stick(short *rx, short *ry)
 {
     static double last_t, hold_x, hold_y, hold_until;
-    struct timespec ts;
     double t, dt, sens, full, dz, v[2], out[2];
     long dx = __atomic_exchange_n(&s_mouse_dx, 0, __ATOMIC_RELAXED);
     long dy = __atomic_exchange_n(&s_mouse_dy, 0, __ATOMIC_RELAXED);
     int i;
 
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    t = xbox_HostNowNs() * 1e-9;
     dt = t - last_t;
     last_t = t;
     if (!dx && !dy) {

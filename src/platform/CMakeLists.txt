@@ -56,5 +56,11 @@ else()
     if(XSDK)
         # Xbox 360: the POSIX calls newlib on xsdk lacks.
         target_sources(platform PRIVATE xsdk_compat/xsdk_compat.c)
+    else()
+        # A game run from an Xbox disc image (kernel/xiso.h). Lives with the
+        # kernel's file layer but is built here: win32_compat.c's
+        # ReadFile/GetFileSize/CloseHandle go through it too, and this library
+        # cannot call into the kernel's.
+        target_sources(platform PRIVATE ${XBOXRECOMP_SRC_DIR}/kernel/xiso.c)
     endif()
 endif()
