@@ -25,7 +25,11 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
+#if defined(__ORBIS__)
+#include <sys/statfs.h>
+#else
 #include <sys/statvfs.h>
+#endif
 #include <dirent.h>
 #include <fnmatch.h>
 #include <ctype.h>
@@ -2064,17 +2068,38 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
     switch (FsInformationClass) {
         case XboxFileFsSizeInformation: {
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
-            struct statvfs vfs;
             int fd = w32_handle_fd(FileHandle);
+            int got_fs = 0;
+            ULONGLONG total = 0, avail = 0;
             /* Xbox geometry, not the host's -- see the note on
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
             info->SectorsPerAllocationUnit = cache_vol_take(FileHandle, 0)
                 ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
-            if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
+#if defined(__ORBIS__)
+            /* OpenOrbis's fstatvfs() discards its output pointer and returns 0
+             * with uninitialized memory; query FreeBSD statfs directly. */
+            if (fd >= 0) {
+                struct statfs sfs;
+                memset(&sfs, 0, sizeof(sfs));
+                if (fstatfs(fd, &sfs) == 0 && sfs.f_bsize > 0 && sfs.f_blocks > 0) {
+                    total = (ULONGLONG)sfs.f_blocks * sfs.f_bsize;
+                    avail = sfs.f_bavail > 0 ? (ULONGLONG)sfs.f_bavail * sfs.f_bsize : 0;
+                    got_fs = 1;
+                }
+            }
+#else
+            {
+                struct statvfs vfs;
+                if (fd >= 0 && fstatvfs(fd, &vfs) == 0 && vfs.f_frsize > 0 && vfs.f_blocks > 0) {
+                    total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
+                    avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;
+                    got_fs = 1;
+                }
+            }
+#endif
+            if (got_fs) {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
-                ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
-                ULONGLONG avail = (ULONGLONG)vfs.f_bavail * vfs.f_frsize;
                 info->TotalAllocationUnits.QuadPart = total / cs;
                 info->AvailableAllocationUnits.QuadPart = avail / cs;
             } else {

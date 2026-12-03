@@ -8,6 +8,7 @@
  * handlers.
  */
 
+#include "../platform/host_x64_faults.h"
 #include "apu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,7 +122,7 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
 
 #endif /* _WIN32 */
 
-#if !defined(_WIN32) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__)))
+#if !defined(_WIN32) && (defined(__aarch64__) || defined(XBOX_HOST_X64_FAULTS))
 /* POSIX: the same hook over sigaction + ucontext, with the A64 decoder
  * (src/platform/mmio_decode_a64.h) on arm64 and the x86-64 decoder
  * (src/platform/mmio_decode_x86_64.h) on Linux. The host's fault handler

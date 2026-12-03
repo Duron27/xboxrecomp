@@ -391,8 +391,12 @@ void xbox_GuestCpuAcquire(void)
  * does not (a contended critical section: the thread that holds it needs
  * the CPU to leave it): the CPU let go of at the call stays free for a
  * while, so the waiters learn now instead of at their next poll. */
+void (*g_xbox_before_block)(void);
+
 void xbox_GuestCpuBlocked(void)
 {
+    if (g_xbox_before_block)
+        g_xbox_before_block();
     if (t_held || !t_guest || !s_waiting || !xbox_GuestCpuOn())
         return;
     EnterCriticalSection(&s_lock);

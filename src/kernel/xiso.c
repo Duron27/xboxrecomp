@@ -36,6 +36,7 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../platform/orbis_stat_fix.h"
 
 extern char **environ;
 

@@ -24,11 +24,12 @@
 #ifndef MMIO_DECODE_X86_64_H
 #define MMIO_DECODE_X86_64_H
 
+#include "host_x64_faults.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 
-#if defined(__x86_64__) && defined(__linux__)
+#if defined(XBOX_HOST_X64_FAULTS)
 
 /* REG_* in <sys/ucontext.h> is glibc's __USE_GNU set. Define it here as well
  * so this header works whether or not the including TU asked for it first;
@@ -142,11 +143,16 @@ static inline void mmio_x86_write_operand_reg(mmio_ctx_t *uc, int reg,
  * does not. */
 static inline uint8_t *mmio_x86_xmm(mmio_ctx_t *uc, int reg)
 {
+#if defined(__ORBIS__)
+    /* FreeBSD: the FXSAVE image is in the mcontext; XMM0 at +0xA0. */
+    return uc->uc_mcontext.fxsave + 0xA0 + (reg & 15) * 16;
+#else
     struct _libc_fpstate *fp = uc->uc_mcontext.fpregs;
 
     if (!fp)
         fp = &uc->__fpregs_mem;
     return (uint8_t *)&fp->_xmm[reg & 15];
+#endif
 }
 
 /* Decode one ModRM byte plus any SIB/displacement that follows it. Returns
@@ -312,7 +318,11 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
      * REX, and a moffs is 4 bytes (2 with 0x67), not 8. ModRM lengths are
      * the same: mod=00 rm=101 is disp32 either way (absolute there, RIP-
      * relative here), and the address itself comes from si_addr. */
+#if defined(__ORBIS__)
+    const int compat = (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xFFFF) == 0x33;
+#else
     const int compat = (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xFFFF) == 0x23;
+#endif
 
     if (!rd || !wr)
         return 0;

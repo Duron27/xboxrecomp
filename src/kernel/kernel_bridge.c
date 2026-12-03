@@ -982,7 +982,8 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
 
 static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
                                   uint32_t ctx2, uint32_t stack_top,
-                                  uint32_t obj_va, uint32_t tls_size)
+                                  uint32_t obj_va, uint32_t tls_size,
+                                  int suspended)
 {
     struct bridge_thread_start *s = malloc(sizeof(*s));
     HANDLE th;
@@ -995,7 +996,13 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
     s->creator_epoch0 = s->creator_epoch
         ? InterlockedCompareExchange(s->creator_epoch, 0, 0) : 0;
 
-    th = CreateThread(NULL, 0, bridge_thread_main, s, 0, NULL);
+    /* CreateSuspended: the thread waits at the trampoline's gate until
+     * NtResumeThread. XAPI's CreateThread(CREATE_SUSPENDED) fills in the new
+     * thread's data between the two; started at once, Morrowind's worker
+     * read that data before it was written and faulted on the PS4, where
+     * the creator is slow enough to lose the race. */
+    th = CreateThread(NULL, 0, bridge_thread_main, s,
+                      suspended ? CREATE_SUSPENDED : 0, NULL);
     if (!th) free(s);
     /* Record the game thread so a host-tick-driven title's watchdog can sample
      * it via xbox_thread_debug_handle. Harmless for default-model titles: they
@@ -1010,13 +1017,14 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
  * of the host thread handle, which is what KeWaitForSingleObject waits on. */
 static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
                                         uint32_t ctx2, uint32_t stack_top,
-                                        uint32_t handle_va, uint32_t tls_size)
+                                        uint32_t handle_va, uint32_t tls_size,
+                                        int suspended)
 {
     uint32_t obj = thobj_alloc();
     HANDLE th, shadow = NULL;
 
     thobj_ref(obj);
-    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
+    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size, suspended);
     if (!th) {
         thobj_unref(obj);   /* the thread's own: it never ran */
     } else {
@@ -1053,6 +1061,7 @@ static void bridge_PsCreateSystemThreadEx(void)
     uint32_t tls_size        = STACK_ARG(3);
     uint32_t start_context1  = STACK_ARG(5);
     uint32_t start_context2  = STACK_ARG(6);
+    int create_suspended     = (STACK_ARG(7) & 0xFF) != 0;   /* BOOLEAN */
     uint32_t start_routine   = STACK_ARG(9);
     /* In SPAWN mode there is no privileged "first call": every thread is real,
      * so the entry can return. In INLINE mode the first call runs the game. */
@@ -1060,8 +1069,9 @@ static void bridge_PsCreateSystemThreadEx(void)
                         && (g_thread_call_count == 0);
     g_thread_call_count++;
 
-    fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X\n",
-            g_thread_call_count, start_routine, start_context1, start_context2);
+    fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X%s\n",
+            g_thread_call_count, start_routine, start_context1, start_context2,
+            create_suspended ? " suspended" : "");
     fflush(stderr);
 
     /* Write a fake handle to the output pointer */
@@ -1160,7 +1170,7 @@ static void bridge_PsCreateSystemThreadEx(void)
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, xbox_handle_ptr,
-                                              tls_size);
+                                              tls_size, create_suspended);
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
@@ -4903,8 +4913,11 @@ static const char* bridge_get_xbox_path(uint32_t obj_attrs_va)
     if (!buf_va) return NULL;
     /* XDK directory searches pass a counted prefix of "directory\\*".
      * The byte after Length need not be NUL or part of the object name. */
-    static RECOMP_TLS char path[65536];
+    /* Per thread, allocated on first use: 64 KB in every thread's TLS
+     * image was too much for the PS4 to start threads with. */
+    static RECOMP_TLS char *path;
     uint16_t length=xbox_rd16(ansi_str_va);
+    if (!path && !(path = (char *)malloc(65536))) return NULL;
     if(length>xbox_rd16(ansi_str_va+2)) return NULL;
     /* Length <= MaximumLength says the string is self-consistent; it does not
      * say the buffer it names is inside the mapping. Without this, a string
@@ -6808,6 +6821,10 @@ static void bridge_NtResumeThread(void)
         bridge_resolve_handle(STACK_ARG(0)),
         (PULONG)XBOX_TO_NATIVE(STACK_ARG(1)));
     xbox_swap_u32s(XBOX_TO_NATIVE(STACK_ARG(1)), 1);
+    if (g_eax)
+        fprintf(stderr, "  [KERNEL] NtResumeThread failed: token 0x%08X -> %p from 0x%08X\n",
+                STACK_ARG(0), (void *)bridge_resolve_handle(STACK_ARG(0)),
+                xbox_rd32(g_esp - 4));
 }
 
 /* ── ObfDereferenceObject (ordinal 250, fastcall: object in ecx)
@@ -10518,7 +10535,7 @@ static void bridge_PsCreateSystemThread(void)
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
-                                              stack_top, xbox_handle_ptr, 0);
+                                              stack_top, xbox_handle_ptr, 0, 0);
                 }
             }
         } else {
@@ -12160,11 +12177,11 @@ static void kernel_thunk_dispatch_body(void)
         fflush(stderr);
     }
 
-    {
+    if ((g_kernel_call_count & 4095) == 0 && g_kernel_call_count > 200) {
         static DWORD last_summary_tick = 0;
         DWORD now = GetTickCount();
         if (last_summary_tick == 0) last_summary_tick = now;
-        if (now - last_summary_tick >= 2000 && g_kernel_call_count > 200) {
+        if (now - last_summary_tick >= 2000) {
             fprintf(stderr, "  [KERNEL] summary: %lld total calls, latest ordinal %u (slot %d) esp=0x%08X\n",
                     g_kernel_call_count, ordinal, slot, g_esp);
             /* And which ones, ranked. "Latest" names whatever the sample
@@ -12301,6 +12318,13 @@ int xbox_KernelSlotMayBlock(uint32_t slot)
     if (slot >= XBOX_KERNEL_THUNK_TABLE_SIZE)
         return 1;
     return xbox_KernelOrdinalMayBlock(g_slot_ordinals[slot]);
+}
+
+uint32_t xbox_KernelSlotOrdinal(uint32_t slot)
+{
+    if (slot >= XBOX_KERNEL_THUNK_TABLE_SIZE)
+        return 0;
+    return (uint32_t)g_slot_ordinals[slot];
 }
 
 recomp_func_t recomp_lookup_kernel(uint32_t xbox_va)

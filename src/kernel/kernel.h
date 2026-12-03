@@ -818,8 +818,10 @@ int      xbox_GuestCpuHeld(void);
 int      xbox_GuestCpuIsGuestThread(void);
 int      xbox_GuestCpuRelease(int kind, uint32_t where);   /* 1 if it was held */
 int      xbox_KernelOrdinalMayBlock(uint32_t ordinal);     /* waits, sleeps, I/O, suspend */
+uint32_t xbox_KernelSlotOrdinal(uint32_t slot);
 void     xbox_GuestCpuAcquire(void);
 void     xbox_GuestCpuBlocked(void);   /* a bridge blocks inside a non-blocking ordinal */
+extern void (*g_xbox_before_block)(void); /* optional hook (e.g. JIT lock release) before blocking */
 void     xbox_GuestCpuPreempt(uint32_t va); /* RECOMP_BACK_EDGE with the flag set */
 int      xbox_GuestCpuEnterCallback(void);      /* 1 when it took the CPU */
 void     xbox_GuestCpuLeaveCallback(int took);

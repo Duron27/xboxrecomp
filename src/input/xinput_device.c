@@ -296,11 +296,20 @@ static int s_ps4_pads_init;
 static void ps4_pads_open(void)
 {
     OrbisUserServiceLoginUserIdList users;
+    OrbisUserServiceInitializeParams up;
+    int32_t uret, pret;
     int k = 0;
     if (s_ps4_pads_init)
         return;
     s_ps4_pads_init = 1;
-    scePadInit();
+    /* Standalone apps (xbeloader without SDL joystick init) must initialize
+     * UserService before querying logged-in users; ALREADY_INITIALIZED is harmless. */
+    memset(&up, 0, sizeof up);
+    up.priority = ORBIS_KERNEL_PRIO_FIFO_NORMAL;
+    uret = sceUserServiceInitialize(&up);
+    pret = scePadInit();
+    fprintf(stderr, "  [INPUT] PS4 init: UserService=0x%08x Pad=0x%08x\n",
+            (unsigned)uret, (unsigned)pret);
     memset(&users, 0xFF, sizeof users);
     if (sceUserServiceGetLoginUserIdList(&users) != 0) {
         int32_t u = -1;
@@ -314,11 +323,13 @@ static void ps4_pads_open(void)
         h = scePadGetHandle(users.userId[i], 0, 0);
         if (h < 0)
             h = scePadOpen(users.userId[i], 0, 0, NULL);
-        fprintf(stderr, "  [INPUT] PS4 pad %d: user %d handle %08x\n", k,
-                (int)users.userId[i], (unsigned)h);
+        fprintf(stderr, "  [INPUT] PS4 pad %d: user 0x%08x handle 0x%08x\n", k,
+                (unsigned)users.userId[i], (unsigned)h);
         if (h >= 0)
             s_ps4_pad[k++] = h;
     }
+    if (k == 0)
+        fprintf(stderr, "  [INPUT] PS4: no pad handles opened!\n");
 }
 
 static int ps4_pad_read(DWORD port, OrbisPadData *d)

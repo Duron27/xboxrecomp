@@ -377,23 +377,27 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
     uintptr_t key = (uintptr_t)guest;
     CRITICAL_SECTION* found = NULL;
     size_t home, i;
+    static __thread uintptr_t t_cs_last_key;
+    static __thread CRITICAL_SECTION* t_cs_last_cs;
 
     if (!key)
         return NULL;
+    if (t_cs_last_key == key)
+        return t_cs_last_cs;
     home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE);
 
-    /* Shared pass first: after start-up almost every call finds an existing
-     * entry, and taking the table exclusively for each of those would put a
-     * global serialisation point in front of the title's own locks. */
-    AcquireSRWLockShared(&g_cs_table_lock);
+    /* Lock-free fast read pass: g_cs_table is insert-only and slot->key is
+     * published with release semantics after InitializeCriticalSection. */
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
         XBOX_CS_SLOT* slot = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
-        if (slot->key == key) { found = &slot->cs; break; }
-        if (slot->key == 0) break;
+        uintptr_t sk = __atomic_load_n(&slot->key, __ATOMIC_ACQUIRE);
+        if (sk == key) {
+            t_cs_last_key = key;
+            t_cs_last_cs = &slot->cs;
+            return &slot->cs;
+        }
+        if (sk == 0) break;
     }
-    ReleaseSRWLockShared(&g_cs_table_lock);
-    if (found)
-        return found;
 
     AcquireSRWLockExclusive(&g_cs_table_lock);
     for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
@@ -401,14 +405,16 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         if (slot->key == key) { found = &slot->cs; break; }
         if (slot->key == 0) {
             InitializeCriticalSection(&slot->cs);
-            slot->key = key;             /* published last: a shared reader
-                                          * that sees the key sees a live
-                                          * lock behind it */
+            __atomic_store_n(&slot->key, key, __ATOMIC_RELEASE);
             found = &slot->cs;
             break;
         }
     }
     ReleaseSRWLockExclusive(&g_cs_table_lock);
+    if (found) {
+        t_cs_last_key = key;
+        t_cs_last_cs = found;
+    }
 
     if (!found && !g_cs_table_full) {
         g_cs_table_full = 1;
@@ -673,9 +679,9 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
              * racing Enter that reads the marker sees a free fast lock,
              * not one frozen mid-claim. */
             if (xbox_atomic_cas32(owner, 0, me) == 0) {
-                xbox_st_le32(lock, 0xFFFFFFFFu);         /* free, fast layout */
-                xbox_st_le32(g, CS_GUEST_MARKER);
                 xbox_st_le32(rec, 1);
+                xbox_st_le32(lock, 0);                   /* held, 0 waiters */
+                xbox_st_le32(g, CS_GUEST_MARKER);
                 return;
             }
         }
@@ -774,8 +780,10 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         int wanted = last && slot->waiters > 0 && cs_handoff_on();
         xbox_cs_clear_owner(cs);
         LeaveCriticalSection(cs);
-        if (wanted)
+        if (wanted) {
+            xbox_GuestCpuBlocked();
             cs_handoff_wait(slot, gen);
+        }
     }
     }
 }

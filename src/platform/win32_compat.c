@@ -82,6 +82,56 @@ int __cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_symbol)
     pthread_setspecific(s_orbis_tls_key, node);
     return 0;
 }
+
+/* OpenOrbis's musl realpath() resolves through /proc/self/fd, which the PS4
+ * doesn't have, so it fails for every path. This one works on the text:
+ * relative to the working directory, "." and ".." folded, and the result
+ * must exist. No symlinks to follow on the PS4's file systems. */
+char *realpath(const char *restrict path, char *restrict resolved)
+{
+    char buf[PATH_MAX], out[PATH_MAX];
+    size_t n = 0;
+    const char *p;
+    struct stat st;
+
+    if (!path) { errno = EINVAL; return NULL; }
+    if (!path[0]) { errno = ENOENT; return NULL; }
+    if (path[0] == '/') {
+        if (snprintf(buf, sizeof buf, "%s", path) >= (int)sizeof buf) { errno = ENAMETOOLONG; return NULL; }
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof cwd)) return NULL;
+        if (snprintf(buf, sizeof buf, "%s/%s", cwd, path) >= (int)sizeof buf) { errno = ENAMETOOLONG; return NULL; }
+    }
+    out[0] = 0;
+    for (p = buf; *p; ) {
+        const char *e;
+        size_t len;
+        while (*p == '/') p++;
+        if (!*p) break;
+        e = strchr(p, '/');
+        len = e ? (size_t)(e - p) : strlen(p);
+        if (len == 1 && p[0] == '.') {
+            /* nothing */
+        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+            while (n > 0 && out[n - 1] != '/') n--;
+            if (n > 0) n--;
+            out[n] = 0;
+        } else {
+            if (n + 1 + len + 1 > sizeof out) { errno = ENAMETOOLONG; return NULL; }
+            out[n++] = '/';
+            memcpy(out + n, p, len);
+            n += len;
+            out[n] = 0;
+        }
+        p += len;
+    }
+    if (n == 0) { out[0] = '/'; out[1] = 0; n = 1; }
+    if (stat(out, &st) != 0) return NULL;
+    if (!resolved) return strdup(out);
+    memcpy(resolved, out, n + 1);
+    return resolved;
+}
 #endif
 #else
 #include <sys/sysinfo.h>
@@ -1234,8 +1284,18 @@ HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
+#if defined(__ORBIS__)
+    /* PS4's default pthread stack is only 64 KB; worker and guest threads
+     * call into libc, SDL, and shader compilers that exceed that quickly. */
+    {
+        size_t want = stackSize ? (size_t)stackSize : (512u << 10);
+        if (want < (512u << 10)) want = (512u << 10);
+        pthread_attr_setstacksize(&attr, want);
+    }
+#else
     if (stackSize)
         pthread_attr_setstacksize(&attr, stackSize < 65536 ? 65536 : stackSize);
+#endif
 
     if (pthread_create(&o->thread, &attr, thread_trampoline, o) != 0) {
         pthread_attr_destroy(&attr);
@@ -1783,6 +1843,10 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD pro
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
+#if defined(__ORBIS__)
+    if (prot & PROT_EXEC)
+        mprotect(p, size, prot);    /* see MapViewOfFileEx */
+#endif
     /* Remember the length: VirtualFree(MEM_RELEASE) is passed size 0 by every
      * Win32 caller, and munmap cannot be called without one. */
     view_register(p, size);
@@ -1820,8 +1884,14 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
 
 BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldProtect)
 {
+    int prot = prot_from_page(newProtect);
     if (oldProtect) *oldProtect = PAGE_READWRITE;
-    return mprotect(address, size, prot_from_page(newProtect)) == 0;
+    /* Native execution: the Xbox's CPU has no NX bit, so anything readable
+     * runs. A read-only .rdata that shares a page with code -- every page on
+     * the PS4, whose pages are 16 KB -- must keep that code executable. */
+    if (g_w32_map_exec && (prot & PROT_READ))
+        prot |= PROT_EXEC;
+    return mprotect(address, size, prot) == 0;
 }
 
 /* ===================================================================== */
@@ -2254,8 +2324,14 @@ static int anon_map_fd(const char *name)
     int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
     if (fd >= 0) shm_unlink(shm_name);
     return fd;
-#elif defined(__XSDK__) || defined(__ORBIS__)
-    /* xsdk / OpenOrbis map anonymous memory only: no memfd_create. */
+#elif defined(__ORBIS__)
+    /* PS4: FreeBSD's anonymous shared memory object (SHM_ANON), which two
+     * MAP_SHARED views alias like a memfd (tested on the console: views at
+     * 0x10000000 and 0x90000000 see each other's stores, executable too). */
+    (void)name;
+    return shm_open((const char *)1 /* SHM_ANON */, O_RDWR, 0600);
+#elif defined(__XSDK__)
+    /* xsdk maps anonymous memory only: no memfd_create. */
     (void)name;
     errno = ENOSYS;
     return -1;
@@ -2349,6 +2425,12 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
         SetLastError(ERROR_INVALID_ADDRESS);
         return NULL;
     }
+#if defined(__ORBIS__)
+    /* PS4: mmap maps a shared view without execute whatever prot asks;
+     * mprotect afterwards grants it (native execution runs code here). */
+    if (prot & PROT_EXEC)
+        mprotect(p, len, prot);
+#endif
     view_register(p, len);
     return p;
 }

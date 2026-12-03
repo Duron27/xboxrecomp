@@ -2694,6 +2694,27 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
     vkCmdClearAttachments(V.cmd, n, ca, 1, &cr);
 }
 
+/* RECOMP_VK_DRAWDIAG: what became of the draws, every 120 flips. */
+static uint64_t s_dd[8];
+static uint32_t s_dd_last[5];
+
+static void drawdiag(void)
+{
+    static int on = -1;
+    static uint32_t flips;
+    if (on < 0)
+        on = getenv("RECOMP_VK_DRAWDIAG") != NULL;
+    if (!on || ++flips % 120)
+        return;
+    fprintf(stderr, "[nv2a-vk] drawdiag flip %u: calls %llu, no count %llu, too big %llu, vsh missing %llu, "
+            "no target %llu, drawn %llu (vsh %llu, wbuffer %llu); last surf %08X zeta %08X control0 %08X count %u rc %u\n",
+            flips, (unsigned long long)s_dd[0], (unsigned long long)s_dd[1], (unsigned long long)s_dd[2],
+            (unsigned long long)s_dd[3], (unsigned long long)s_dd[4], (unsigned long long)s_dd[5],
+            (unsigned long long)s_dd[6], (unsigned long long)s_dd[7],
+            s_dd_last[0], s_dd_last[1], s_dd_last[2], s_dd_last[3], s_dd_last[4]);
+    memset(s_dd, 0, sizeof s_dd);
+}
+
 static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
 {
     const Nv2aRenderState *rs = b->state;
@@ -2722,10 +2743,20 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     VkDeviceSize ioff = 0, vshoff = 0;
     uint32_t dyn[2];
 
-    if (!b->count || vbytes > V.vbuf.size || (b->vsh && !vsh))
+    s_dd[0]++;
+    if (!b->count || vbytes > V.vbuf.size || (b->vsh && !vsh)) {
+        s_dd[b->count ? (vbytes > V.vbuf.size ? 2 : 3) : 1]++;
         return;
-    if (!target(ns, rs, &si, &zi, &rp))
+    }
+    if (!target(ns, rs, &si, &zi, &rp)) {
+        s_dd[4]++;
         return;
+    }
+    s_dd[5]++;
+    if (vsh) s_dd[6]++;
+    if ((rs->control0 >> 16) & 1u) s_dd[7]++;
+    s_dd_last[0] = ns->color_va; s_dd_last[1] = rs->zeta_va; s_dd_last[2] = rs->control0;
+    s_dd_last[3] = b->count; s_dd_last[4] = (uint32_t)has_rc;
 
     /* Textures first: uploads and readbacks happen outside a pass. */
     memset(&un, 0, sizeof un);
@@ -3164,6 +3195,7 @@ static void vk_flip(void)
 {
     surf_stats();
     dbg_poll();
+    drawdiag();
 }
 
 /* Guest memory under a surface changed without a draw (a 2D blit): the

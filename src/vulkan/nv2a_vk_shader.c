@@ -87,13 +87,11 @@ static const char *s_vs =
     "    v_d1w = a_d1 * w;\n"
     "    v_t0 = a_t0; v_t1 = a_t1; v_t2 = a_t2; v_t3 = a_t3;\n"
     "    v_lin = vec4(a_fog.x * w, w, 0.0, 0.0);\n"
-    "    {\n"
-    "        /* For a W-buffer (SET_CONTROL0 Z_PERSPECTIVE): z/w and 1/w, both\n"
-    "         * linear in screen space; the fragment depth is their ratio. */\n"
-    "        float zw = gl_Position.w != 0.0 ? 1.0 / gl_Position.w : 0.0;\n"
-    "        v_lin.z = gl_Position.z * zw * zw;\n"
-    "        v_lin.w = zw;\n"
-    "    }\n"
+    "    /* For a W-buffer (SET_CONTROL0 Z_PERSPECTIVE) the depth is w itself\n"
+    "     * over the buffer's maximum (xemu psh.c): w is linear in clip space,\n"
+    "     * so its perspective-correct interpolation is exact per pixel. */\n"
+    "    v_lin.z = w * pc.vp.z;\n"
+    "    v_lin.w = w;\n"
     "}\n";
 
 const char *nv2a_vk_vertex_source(void)
@@ -253,12 +251,8 @@ static const char *s_vs_prog =
     "    v_d0w = clamp(O[3], 0.0, 1.0) * w;\n"
     "    v_d1w = clamp(O[4], 0.0, 1.0) * w;\n"
     "    v_t0 = O[9]; v_t1 = O[10]; v_t2 = O[11]; v_t3 = O[12];\n"
-    "    {\n"
-    "        /* For a W-buffer (SET_CONTROL0 Z_PERSPECTIVE): z/w and 1/w, both\n"
-    "         * linear in screen space; the fragment depth is their ratio. */\n"
-    "        float zw = gl_Position.w != 0.0 ? 1.0 / gl_Position.w : 0.0;\n"
-    "        v_lin = vec4(fogf(O[5].x) * w, w, gl_Position.z * zw * zw, zw);\n"
-    "    }\n"
+    "    /* W-buffer depth: w over the buffer's maximum, as in s_vs. */\n"
+    "    v_lin = vec4(fogf(O[5].x) * w, w, w * pc.vp.z, w);\n"
     "}\n";
 
 const char *nv2a_vk_vertex_program_source(void)
@@ -555,17 +549,15 @@ char *nv2a_vk_gen_fragment(const Nv2aVkShaderKey *k)
          "    vec4 V1 = v_d1w * iw;\n"
          "    vec4 o;\n");
     if (k->wbuffer)
-        /* W-buffer: the hardware stores eye distance, interpolated
-         * perspective-correct -- not z/w, linear across the screen, as the
-         * rasteriser would. A title's z is w times a constant there, so the
-         * linear form put a large triangle's middle (a floor, a counter)
-         * at the wrong depth against small ones: hands through the counter.
-         * 1/w <= 0 is behind the eye, clipped before any fragment: the far
-         * plane stands in. Not gl_FragCoord.z, which the 360's shader
-         * compiler (xost) refuses: its pixel parameters hold no depth, and
-         * every W-buffer draw (Morrowind's world) was dropped. */
-        emit(&b, "    gl_FragDepth = v_lin.w > 0.0 ? clamp(v_lin.z / v_lin.w, 0.0, 1.0)\n"
-                 "                                 : 1.0;\n");
+        /* W-buffer: the hardware stores w, the eye distance, interpolated
+         * perspective-correct, over the buffer's maximum (xemu psh.c) --
+         * not z/w. Morrowind's W-buffer projection leaves z/w nearly
+         * constant (1.6766e7 of 2^24 across a whole interior) while w runs
+         * 0..2^24, so storing z/w sorted near and far wrongly: far deck
+         * planks over Jiub. w <= 0 is behind the eye: the far plane stands
+         * in. Not gl_FragCoord, which the 360's shader compiler (xost)
+         * refuses: its pixel parameters hold no depth. */
+        emit(&b, "    gl_FragDepth = v_lin.w > 0.0 ? clamp(v_lin.z, 0.0, 1.0) : 1.0;\n");
 
     if (!k->has_rc) {
         if (k->tex0) {

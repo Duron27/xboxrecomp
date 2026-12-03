@@ -6,6 +6,7 @@
  * plus a trace of every register access, because what the driver does after
  * that decides how the rest gets built.
  */
+#include "../platform/host_x64_faults.h"
 #include "ohci.h"
 #include "../platform/mmio_decode.h"
 #include "../platform/mmio_decode_a64.h"
@@ -27,7 +28,7 @@
  * model off (see xbox_OhciInit). */
 #if defined(_WIN32)
 #  define OHCI_TRAP_WIN32 1
-#elif defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
+#elif defined(__aarch64__) || defined(XBOX_HOST_X64_FAULTS)
 #  define OHCI_TRAP_POSIX 1
 #endif
 
@@ -1393,9 +1394,10 @@ void xbox_OhciInit(void)
      * A failed protect switches the model off rather than leaving it half on:
      * a controller whose registers read as zero out of RAM is exactly the
      * situation this exists to end, and it would look identical. */
-#if defined(__XSDK__) || defined(__ORBIS__)
-    /* Xbox 360 / PS4: the CPU is interpreted, and it hands every access to an
-     * owned register to xbox_OhciMmioAccess (xbox_MmioOwns); nothing has to fault. */
+#if defined(__XSDK__) || (defined(__ORBIS__) && !defined(XBOX_HOST_X64_FAULTS))
+    /* Xbox 360 / PS4 interpreter: the CPU hands every access to an owned
+     * register to xbox_OhciMmioAccess (xbox_MmioOwns); nothing has to fault.
+     * The PS4's native loader runs the title on the CPU, so it traps. */
     if (0)
 #endif
     {

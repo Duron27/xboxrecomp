@@ -17,6 +17,7 @@
 #if !defined(_WIN32)
 
 #include "xbox_winnt.h"
+#include "orbis_stat_fix.h"
 
 #ifdef __cplusplus
 extern "C" {

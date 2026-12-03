@@ -864,11 +864,16 @@ int g_nv2a_flip_present;
 volatile int g_nv2a_gpu_state;
 static void (*s_backend_present_sync)(void);
 
+static int backend_alloc(void);
+static int executor_alloc(void);
+
 void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
                                              void (*present_sync)(void))
 {
     s_backend = backend;
     s_backend_present_sync = backend ? present_sync : NULL;
+    if (backend && backend->draw)
+        executor_alloc();
 }
 
 static int s_backend_full_only;
@@ -1627,14 +1632,26 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
          * the executor's time. Keyed on the block's bytes as well as its
          * address, so a texture rewritten in place (a render target reused,
          * a streamed mip) never returns stale texels.
-         * ponytail: single-threaded executor, so a plain static table. */
-        static NV_TLS struct { uintptr_t key; uint32_t fmt; uint64_t raw[2];
-                        uint32_t px[16]; } cache[4096];
+         * ponytail: single-threaded executor, so a plain static table.
+         * The 384 KB table is per thread but allocated on first use: as a
+         * thread-local array it went into every thread's TLS image, and the
+         * PS4 couldn't start threads with one that large. */
+        typedef struct { uintptr_t key; uint32_t fmt; uint64_t raw[2];
+                         uint32_t px[16]; } DxtCacheEntry;
+        static NV_TLS DxtCacheEntry *cache;
+        static NV_TLS DxtCacheEntry cache_one;  /* if the table can't be had */
+        static NV_TLS size_t cache_mask;
+        if (!cache) {
+            cache = (DxtCacheEntry *)calloc(4096, sizeof *cache);
+            cache_mask = cache ? 4095 : 0;
+            if (!cache)
+                cache = &cache_one;
+        }
         uint32_t bb = d3d8_format_dxt_block_bytes(fmt);
         uint32_t bx = u >> 2, by = v >> 2, bw = (t->width + 3) >> 2;
         const uint8_t *blk = XBOX_VA8(base) + ((size_t)by * bw + bx) * bb;
         uintptr_t key = (uintptr_t)blk;
-        size_t slot = ((key / bb) ^ (key >> 16)) & 4095;
+        size_t slot = ((key / bb) ^ (key >> 16)) & cache_mask;
         uint64_t raw[2] = {0, 0};
         memcpy(raw, blk, bb);
         if (cache[slot].key != key || cache[slot].fmt != fmt
@@ -2701,8 +2718,13 @@ static int s_xf_no_tex;
  * and fixed-function paths here, or the screen-space path below -- the back
  * end only ever sees surface pixels. Past the cap the rest of the batch is
  * dropped. */
-#define NV_BACKEND_MAX_VERTS (NV_MAX_INDICES * 3)
-static Nv2aVertex *s_bverts;     /* about 5.5 MB: allocated by the first vertex */
+/* 16384 triangles: a larger batch is handed over in pieces (backend_slot),
+ * which kept the arrays at about 7 MB instead of 30 -- the PS4 host has
+ * under 100 MB for everything. */
+#define NV_BACKEND_MAX_VERTS (16384 * 3)
+static int s_bflush_tex;          /* the batch's backend_flush argument */
+static void backend_flush(int textured);
+static Nv2aVertex *s_bverts;     /* allocated by backend_alloc */
 static uint32_t   s_bcount;
 static uint32_t   s_skip_a, s_skip_b, s_draw_no, s_skip_tex, s_skip_only;   /* RECOMP_SKIP_FILE, see skip_flip */
 /* The vertex outputs behind s_bverts, for a back end that runs the
@@ -2711,14 +2733,35 @@ static uint32_t   s_skip_a, s_skip_b, s_draw_no, s_skip_tex, s_skip_only;   /* R
 static Nv2aVertexFull *s_bfull;
 static int s_bfull_missing;
 
+/* The batch arrays, about 7 MB together. Allocated when the back end
+ * registers, before the title starts, and not at its first draw: on the PS4
+ * the host has under 100 MB of flexible memory, and once Morrowind's game
+ * image had filled its caches the calloc failed. Every triangle was then
+ * dropped without a word, and the screen alternated between the title's
+ * light-blue clear and black. */
+static int backend_alloc(void)
+{
+    static int said;
+    if (!s_bverts)
+        s_bverts = (Nv2aVertex *)calloc(NV_BACKEND_MAX_VERTS, sizeof *s_bverts);
+    if (s_bverts && !s_bfull)
+        s_bfull = (Nv2aVertexFull *)calloc(NV_BACKEND_MAX_VERTS, sizeof *s_bfull);
+    if (s_bverts && s_bfull)
+        return 1;
+    if (!said++)
+        fprintf(stderr, "[GPU] out of memory for the back end's batch arrays (%zu KB): "
+                "draws are dropped\n",
+                (size_t)NV_BACKEND_MAX_VERTS * (sizeof *s_bverts + sizeof *s_bfull) >> 10);
+    /* (executor_alloc reports the memory left with its own failures.) */
+    return 0;
+}
+
 static Nv2aVertex *backend_slot(void)
 {
-    if (!s_bverts
-        && !(s_bverts = (Nv2aVertex *)calloc(NV_BACKEND_MAX_VERTS, sizeof *s_bverts)))
+    if ((!s_bverts || !s_bfull) && !backend_alloc())
         return NULL;
-    if (!s_bfull
-        && !(s_bfull = (Nv2aVertexFull *)calloc(NV_BACKEND_MAX_VERTS, sizeof *s_bfull)))
-        return NULL;
+    if (s_bcount + 3 > NV_BACKEND_MAX_VERTS)
+        backend_flush(s_bflush_tex);    /* full: hand over what is there */
     if (s_bcount + 3 > NV_BACKEND_MAX_VERTS)
         return NULL;
     return &s_bverts[s_bcount];
@@ -4052,9 +4095,10 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
     }
 }
 
-/* About 7 MB, so allocated by the first batch that transforms rather than
- * carried in every build that never turns the executor on. */
+/* The vertex outputs, about 8 MB, and raster_batch_program's post-transform
+ * cache tables: allocated by executor_alloc. */
 static Nv2aVshOutput *s_xf;
+static uint32_t *s_xc_stamp, *s_xc_where, *s_xc_dup;
 
 /* Does this batch run the title's vertex program? RECOMP_NO_VSH turns the
  * interpreter off (the batch then falls to the screen-space heuristics). */
@@ -4159,11 +4203,67 @@ static void xf_transform_job(int k, int n)
  * the title waited on the GPU (Conker's lobby: 4 fps). 0: not taken (no
  * back end for it, a program that writes c[], a traced frame, or
  * RECOMP_VK_CPU_VSH=1), and the batch goes through the interpreter. */
+/* Its staging (about 18 MB), allocated by executor_alloc. */
+static float (*gv_vin)[16][4];
+static uint32_t *gv_vidx, *gv_slot, *gv_stamp, *gv_where;
+
+/* Every large array the executor works in, allocated once when a back end
+ * registers -- before the title runs and fills the host's memory -- instead
+ * of by the first batch that needs it. On the PS4 the host has under 100 MB
+ * of flexible memory; Morrowind's game image (morrowind.xbe, after New Game)
+ * had used it up by its first draw, the transform outputs' calloc failed,
+ * and every batch returned without drawing: the screen alternated between
+ * the title's clear colour and black. A failure is now said once, with the
+ * memory left. In order of need: the interpreter's (s_xf, its cache tables),
+ * the back end's batch arrays, then the GPU-program staging, which can be
+ * done without (the interpreter takes those batches). */
+size_t xbox_host_free_bytes(void) __attribute__((weak));
+static int s_executor_lazy;      /* 0 while registering: the optional staging waits */
+static int executor_alloc(void)
+{
+    static int said;
+    size_t gv_bytes = (size_t)NV_MAX_INDICES * (sizeof *gv_vin + 8 * sizeof(uint32_t)) + 2 * 65536 * 4;
+    if (!s_xf)
+        s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf);
+    if (!s_xc_stamp) s_xc_stamp = (uint32_t *)calloc(65536, sizeof *s_xc_stamp);
+    if (!s_xc_where) s_xc_where = (uint32_t *)calloc(65536, sizeof *s_xc_where);
+    if (!s_xc_dup)   s_xc_dup = (uint32_t *)malloc(NV_MAX_INDICES * sizeof *s_xc_dup);
+    if (!s_xf_uniq)  s_xf_uniq = (uint32_t *)malloc(NV_MAX_INDICES * sizeof *s_xf_uniq);
+    if (s_backend && s_backend->draw)
+        backend_alloc();
+    if (s_backend && s_backend->gpu_vertex_programs && !gv_vin && s_executor_lazy) {
+        gv_vin = malloc((size_t)NV_MAX_INDICES * sizeof *gv_vin);
+        gv_vidx = malloc((size_t)NV_MAX_INDICES * 6 * sizeof *gv_vidx);
+        gv_slot = malloc((size_t)NV_MAX_INDICES * sizeof *gv_slot);
+        gv_stamp = calloc(65536, sizeof *gv_stamp);
+        gv_where = calloc(65536, sizeof *gv_where);
+        if (!gv_vin || !gv_vidx || !gv_slot || !gv_stamp || !gv_where) {
+            free(gv_vin); free(gv_vidx); free(gv_slot); free(gv_stamp); free(gv_where);
+            gv_vin = NULL; gv_vidx = gv_slot = gv_stamp = gv_where = NULL;
+            if (!(said & 2)) {
+                said |= 2;
+                fprintf(stderr, "[GPU] out of memory for GPU vertex-program staging (%zu KB, %zu MB left):"
+                        " programs run in the interpreter\n", gv_bytes >> 10,
+                        xbox_host_free_bytes ? xbox_host_free_bytes() >> 20 : 0);
+            }
+        }
+    }
+    if (s_xf && s_xc_stamp && s_xc_where && s_xc_dup && s_xf_uniq)
+        return 1;
+    if (!(said & 1)) {
+        said |= 1;
+        fprintf(stderr, "[GPU] out of memory for the vertex transform arrays (%zu KB, %zu MB left):"
+                " draws are dropped\n",
+                ((size_t)NV_MAX_INDICES * (sizeof *s_xf + 8) + 2 * 65536 * 4) >> 10,
+                xbox_host_free_bytes ? xbox_host_free_bytes() >> 20 : 0);
+    }
+    return 0;
+}
+
 static int raster_batch_program_gpu(void)
 {
     static int off = -1;
-    static float (*vin)[16][4];
-    static uint32_t *vidx, *slot, *stamp, *where, batch_id;
+    static uint32_t batch_id;
     const uint32_t (*prog)[4];
     const float (*consts)[4];
     uint32_t ninstr, n = s_gpu.idx_count, nu = 0, ni = 0, i, a;
@@ -4187,43 +4287,40 @@ static int raster_batch_program_gpu(void)
     }
     if (!nv2a_vsh_program_span(&prog, &ninstr, &consts))
         return 0;
-    if (!vin) {
-        vin = malloc((size_t)NV_MAX_INDICES * sizeof *vin);
-        vidx = malloc((size_t)NV_MAX_INDICES * 6 * sizeof *vidx);
-        slot = malloc((size_t)NV_MAX_INDICES * sizeof *slot);
-        stamp = calloc(65536, sizeof *stamp);
-        where = calloc(65536, sizeof *where);
-        if (!vin || !vidx || !slot || !stamp || !where) {
+    if (!gv_vin) {
+        s_executor_lazy = 1;
+        executor_alloc();
+        if (!gv_vin) {                  /* the interpreter takes these batches */
             off = 1;
             return 0;
         }
     }
     if (++batch_id == 0) {
-        memset(stamp, 0, 65536 * sizeof *stamp);
+        memset(gv_stamp, 0, 65536 * sizeof *gv_stamp);
         batch_id = 1;
     }
     /* Distinct vertices, as the post-transform cache in
      * raster_batch_program: the inputs depend only on the index. */
     for (i = 0; i < n; i++) {
         uint32_t ix = s_gpu.idx[i];
-        if (ix < 65536 && stamp[ix] == batch_id) {
-            slot[i] = where[ix];
+        if (ix < 65536 && gv_stamp[ix] == batch_id) {
+            gv_slot[i] = gv_where[ix];
             continue;
         }
         for (a = 0; a < NV2A_VSH_INPUTS; a++) {
             if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
-                memcpy(vin[nu][a], s_gpu.imm_attr[a], sizeof vin[nu][a]);
+                memcpy(gv_vin[nu][a], s_gpu.imm_attr[a], sizeof gv_vin[nu][a]);
             else
-                fetch_attr(&s_gpu.attr[a], ix, vin[nu][a]);
+                fetch_attr(&s_gpu.attr[a], ix, gv_vin[nu][a]);
         }
-        slot[i] = nu;
+        gv_slot[i] = nu;
         if (ix < 65536) {
-            stamp[ix] = batch_id;
-            where[ix] = nu;
+            gv_stamp[ix] = batch_id;
+            gv_where[ix] = nu;
         }
         nu++;
     }
-#define TRI(x, y, z) (vidx[ni++] = slot[x], vidx[ni++] = slot[y], vidx[ni++] = slot[z])
+#define TRI(x, y, z) (gv_vidx[ni++] = gv_slot[x], gv_vidx[ni++] = gv_slot[y], gv_vidx[ni++] = gv_slot[z])
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
@@ -4258,9 +4355,9 @@ static int raster_batch_program_gpu(void)
 #undef TRI
     if (!ni)
         return 1;
-    vb.inputs = (const float (*)[16][4])vin;
+    vb.inputs = (const float (*)[16][4])gv_vin;
     vb.ninputs = nu;
-    vb.indices = vidx;
+    vb.indices = gv_vidx;
     vb.nindices = ni;
     vb.program = prog;
     vb.ninstr = ninstr;
@@ -4286,8 +4383,9 @@ static void raster_batch_program(void)
     if (raster_batch_program_gpu())
         return;
 
-    if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
-        return;
+    if ((!s_xf || !s_xc_stamp || !s_xc_where || !s_xc_dup || !s_xf_uniq)
+            && !executor_alloc())
+        return;                         /* said once, by executor_alloc */
     /* A post-transform cache, as the hardware has: an indexed mesh names
      * each vertex once per triangle that uses it, and the program's output
      * depends only on the index within one batch (the constants and arrays
@@ -4296,20 +4394,10 @@ static void raster_batch_program(void)
      * ones then run on the raster pool when there are enough of them: the
      * interpreter only reads shared state, unless the program writes c[]. */
     {
-        static uint32_t *stamp;          /* batch id that filled the slot */
-        static uint32_t *where;          /* s_xf entry holding the result */
-        static uint32_t *dup;            /* i: copy from s_xf[dup[i]], or ~0 */
+        uint32_t *stamp = s_xc_stamp, *where = s_xc_where, *dup = s_xc_dup;
         static uint32_t batch_id;
         uint32_t nu = 0;
 
-        if (!stamp) {
-            stamp = (uint32_t *)calloc(65536, sizeof *stamp);
-            where = (uint32_t *)calloc(65536, sizeof *where);
-            dup = (uint32_t *)malloc(NV_MAX_INDICES * sizeof *dup);
-            s_xf_uniq = (uint32_t *)malloc(NV_MAX_INDICES * sizeof *s_xf_uniq);
-            if (!stamp || !where || !dup || !s_xf_uniq)
-                return;
-        }
         if (++batch_id == 0) {           /* wrapped: forget every slot */
             memset(stamp, 0, 65536 * sizeof *stamp);
             batch_id = 1;
@@ -4329,8 +4417,9 @@ static void raster_batch_program(void)
         }
         /* The first serially: it decodes the program, and says whether
          * one is loaded at all. */
-        if (!nu || !transform_vertex(s_gpu.idx[s_xf_uniq[0]], &s_xf[s_xf_uniq[0]]))
+        if (!nu || !transform_vertex(s_gpu.idx[s_xf_uniq[0]], &s_xf[s_xf_uniq[0]])) {
             return;                                    /* no program loaded */
+        }
         s_xf_nu = nu;
         s_xf_failed = 0;
         /* Fixed function too: ffp_vertex reads only the batch's state (its
@@ -4347,8 +4436,9 @@ static void raster_batch_program(void)
             pool_run(xf_transform_job);
         else
             xf_transform_job(0, 1);
-        if (s_xf_failed)
+        if (s_xf_failed) {
             return;
+        }
         for (i = 0; i < n; i++)
             if (dup[i] != ~0u)
                 s_xf[i] = s_xf[dup[i]];
@@ -4357,6 +4447,7 @@ static void raster_batch_program(void)
     {
         const VertexAttr *tc = texcoord_attr();
         s_xf_no_tex = !batch_uses_program() && !(tc->offset && tc->stride);
+        s_bflush_tex = !s_xf_no_tex;
     }
     if (batch_uses_program()) {
         s_gpu.batches_program++;
@@ -4546,6 +4637,7 @@ static void raster_batch(void)
             note_texture_use();
         }
     }
+    s_bflush_tex = textured;
 
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
@@ -4777,9 +4869,12 @@ static void draw_primitive(void)
                                 reg_f(0x09D0), reg_f(0x09D4), reg_f(0x09D8), reg_f(0x09DC),
                                 s_gpu.fog_color, o.fog[0], fog_factor(o.fog[0]));
                     if (ffp_vertex(s_gpu.idx[0], &o))
-                        fprintf(stderr, "[FTRACE]     ffp v0 -> %g %g %g w %g | skin %X light %X | M %g %g %g %g / %g %g %g %g / %g %g %g %g / %g %g %g %g\n",
+                        fprintf(stderr, "[FTRACE]     ffp v0 -> %g %g %g w %g | skin %X light %X mask %X colmat %X scene %g %g %g d0 %g %g %g %g | M %g %g %g %g / %g %g %g %g / %g %g %g %g / %g %g %g %g\n",
                                 o.pos[0], o.pos[1], o.pos[2], o.pos[3],
                                 s_reg[0x0328 / 4], s_reg[0x0314 / 4],
+                                s_reg[0x03BC / 4], s_reg[0x0298 / 4],
+                                reg_f(0x0A10), reg_f(0x0A14), reg_f(0x0A18),
+                                o.d0[0], o.d0[1], o.d0[2], o.d0[3],
                                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
                                 m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
                 }
@@ -6333,6 +6428,8 @@ void nv2a_pb_exec_report(void)
             (unsigned long long)s_gpu.pixels, s_gpu.drawn_offset,
             dma_resolve(s_gpu.drawn_offset), s_gpu.color_offset,
             dma_resolve(s_gpu.color_offset));
+    if (xbox_host_free_bytes)
+        fprintf(stderr, "[GPU] host memory free %zu MB\n", xbox_host_free_bytes() >> 20);
     fprintf(stderr, "[GPU] rasterised %u triangles; %u batches skipped as not"
                     " screen-space, %u triangles fully off-surface\n",
             s_gpu.tris_drawn, s_gpu.batches_untransformed,

@@ -119,6 +119,15 @@ int guest_vmem_init(ptrdiff_t offset, uint64_t mirror_lo, uint64_t mirror_top)
     host = (void *)((uintptr_t)s_lo + (uintptr_t)offset);
 
     bytes = host_free_run((uintptr_t)host, GUEST_VMEM_TOP - s_lo) & ~(size_t)0xFFFF;
+#if defined(__ORBIS__)
+    /* PS4: a reservation is charged as flexible memory in full, PROT_NONE
+     * or not, so it is capped as in the table model. */
+    {
+        const char *mb = getenv("RECOMP_EXT_VMA_MB");
+        if (mb && atoi(mb) > 0 && (size_t)atoi(mb) << 20 < bytes)
+            bytes = (size_t)atoi(mb) << 20;
+    }
+#endif
     if (bytes && !VirtualAlloc(host, bytes, MEM_RESERVE, PAGE_NOACCESS))
         bytes = 0;
     if (!bytes) {

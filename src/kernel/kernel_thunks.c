@@ -445,28 +445,37 @@ void xbox_kernel_init(void)
      * bridge reads). That makes the table match any title's import order.
      * Without a mapped XBE, fall back to the static reference list below. */
     xbox_kernel_get_thunk_address(&thunk_base, &thunk_count);
-    for (ULONG i = 0; i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
-        ULONG ordinal;
+    {
+        int use_xbe_thunks = (thunk_base != 0 && xbox_MemoryLayoutReady());
+        ULONG limit = use_xbe_thunks ? thunk_count : XBOX_KERNEL_THUNK_TABLE_SIZE;
+        if (limit > XBOX_KERNEL_THUNK_TABLE_SIZE)
+            limit = XBOX_KERNEL_THUNK_TABLE_SIZE;
 
-        if (thunk_base && i < thunk_count && xbox_MemoryLayoutReady()) {
-            uint32_t entry = xbox_le32((const void *)(XBOX_VA8((thunk_base + i * 4))));
-            if (entry == 0) {
-                break;  /* rest of the table is empty */
+        for (ULONG i = 0; i < limit; i++) {
+            ULONG ordinal;
+
+            if (use_xbe_thunks) {
+                uint32_t entry = xbox_le32((const void *)(XBOX_VA8((thunk_base + i * 4))));
+                if (entry == 0) {
+                    break;  /* rest of the table is empty */
+                }
+                ordinal = entry & 0x7FFFFFFF;
+            } else {
+                ordinal = g_thunk_ordinals[i];
+                if (ordinal == 0)
+                    break;
             }
-            ordinal = entry & 0x7FFFFFFF;
-        } else {
-            ordinal = g_thunk_ordinals[i];
-        }
 
-        ULONG_PTR ptr = xbox_resolve_ordinal(ordinal);
+            ULONG_PTR ptr = xbox_resolve_ordinal(ordinal);
 
-        if (ptr) {
-            xbox_kernel_thunk_table[i] = ptr;
-            resolved++;
-        } else {
-            /* Point unresolved thunks to our error handler */
-            xbox_kernel_thunk_table[i] = (ULONG_PTR)xbox_unresolved_thunk;
-            unresolved++;
+            if (ptr) {
+                xbox_kernel_thunk_table[i] = ptr;
+                resolved++;
+            } else {
+                /* Point unresolved thunks to our error handler */
+                xbox_kernel_thunk_table[i] = (ULONG_PTR)xbox_unresolved_thunk;
+                unresolved++;
+            }
         }
     }
 

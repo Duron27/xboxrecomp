@@ -15,6 +15,7 @@
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
+#include "../platform/host_x64_faults.h"
 #include "../net/nvnet.h"
 #include "xbox_memory_layout.h"
 #include "kernel.h"
@@ -33,6 +34,16 @@
 #include <setjmp.h>
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
+#endif
+
+#if defined(__ORBIS__) && defined(XBOX_HOST_X64_FAULTS)
+/* orbis_signal_fix.h routes sigaction() here; xbeloader's native CPU
+ * overrides it to wrap every handler. */
+__attribute__((weak)) int xbox_ps4_sigaction(int sig, const struct sigaction *act,
+                                             struct sigaction *old)
+{
+    return xbox_ps4_sigaction_raw(sig, act, old);
+}
 #endif
 
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
@@ -698,7 +709,7 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
 }
 
 #if !defined(_WIN32) && (defined(__aarch64__) \
-        || (defined(__x86_64__) && defined(__linux__)))
+        || defined(XBOX_HOST_X64_FAULTS))
 #if defined(__aarch64__)
 #include "../platform/mmio_decode_a64.h"
 #else
@@ -778,7 +789,7 @@ static void ac97_arm_write_trap(void)
     if (!g_mcpx_memory || g_ac97_page)
         return;
 #if !defined(_WIN32) && !defined(__aarch64__) \
-        && !(defined(__x86_64__) && defined(__linux__))
+        && !defined(XBOX_HOST_X64_FAULTS)
     /* No POSIX decoder for this host's stores: a trapped write would be a
      * fault nothing services. Leave the page writable. */
     (void)old;
@@ -792,7 +803,7 @@ static void ac97_arm_write_trap(void)
      * through to the Win32 VEH path below, which the shim cannot arm, and a
      * DirectSound channel reset spun forever (Conker, sub_004CE34C). */
 #if !defined(_WIN32) && (defined(__aarch64__) \
-        || (defined(__x86_64__) && defined(__linux__)))
+        || defined(XBOX_HOST_X64_FAULTS))
     (void)old;
     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
     if (g_ac97_hsize < AC97_TRAP_BYTES)
@@ -890,7 +901,7 @@ int xbox_VehMmioFault(void *exception_pointers)
     return 0;
 }
 #else
-#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
+#if defined(__aarch64__) || defined(XBOX_HOST_X64_FAULTS)
 extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
                                        uint32_t fault_xbox_va, int is_write);
 #endif
@@ -902,7 +913,7 @@ extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
  * returns 0. */
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
-#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
+#if defined(__aarch64__) || defined(XBOX_HOST_X64_FAULTS)
     uint32_t va;
 
     if (!mmio_fault_va(fault, &va))
@@ -1497,7 +1508,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
     return (volatile uint32_t *)((char *)g_nv2a_memory + offset);
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(XBOX_HOST_X64_FAULTS)
 /* ---- PGRAPH's write-1-to-clear interrupt register, while a trap is up ----
  *
  * The aperture is plain memory, which is right for nearly every register and
@@ -1976,7 +1987,10 @@ static void xbox_Nv2aAckStart(void)
     dsp_ack_init();
     poke_init();
     g_nv2a_ack_stop = 0;
-    g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
+    /* The NV2A thread compiles shaders (glslang + psbc on PS4) whose parsers
+     * and IR passes use large stack frames; give it 4 MB explicitly so hosts
+     * with small default pthread stacks do not overflow on the first draw. */
+    g_nv2a_ack_thread = CreateThread(NULL, 4u << 20, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
     if (g_nv2a_ack_thread) {
         fprintf(stderr, "  NV2A busy-bit ack: %zu register(s) acknowledged\n",
@@ -2346,8 +2360,8 @@ static LONG CALLBACK watch_veh(PEXCEPTION_POINTERS ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#if defined(__XSDK__) || defined(__ORBIS__)
-/* Xbox 360 / PS4: no signals, so no write trap (RECOMP_WATCH stays off). */
+#if defined(__XSDK__) || (defined(__ORBIS__) && !defined(XBOX_HOST_X64_FAULTS))
+/* Xbox 360 / PS4 interpreter: no signals, so no write trap (RECOMP_WATCH stays off). */
 static int watch_posix_arm(void) { return 0; }
 #elif !defined(_WIN32)
 /* POSIX: no single-step from a signal handler on arm64, so the trap is
@@ -2375,6 +2389,10 @@ static struct sigaction g_watch_prev_bus, g_watch_prev_segv;
 
 static void watch_sym(void *pc, const char *tag, int n)
 {
+#if defined(__ORBIS__)
+    fprintf(stderr, "         %s%-2d %p\n", tag, n, pc);
+    return;
+#endif
     Dl_info di;
     if (pc && dladdr(pc, &di) && di.dli_sname)
         fprintf(stderr, "         %s%-2d %s+0x%lX\n", tag, n, di.dli_sname,
@@ -2419,7 +2437,21 @@ static void watch_posix_stack(void *ucv)
         fprintf(stderr, "            (previous frame x%d more)\n", reps);
 #else
     (void)ucv;
+#if defined(XBOX_HOST_X64_FAULTS)
+    {   /* Native x86: the writer is the faulting instruction itself. */
+        ucontext_t *uc = (ucontext_t *)ucv;
+        long long *g = uc->uc_mcontext.gregs;
+        uint32_t esp = (uint32_t)g[REG_RSP], i;
+        fprintf(stderr, "         rip %llx cs %llx esp %08X:", (unsigned long long)g[REG_RIP],
+                (unsigned long long)(g[REG_CSGSFS] & 0xFFFF), esp);
+        if ((g[REG_CSGSFS] & 0xFFFF) == 0x33 || (g[REG_CSGSFS] & 0xFFFF) == 0x23)
+            for (i = 0; i < 12; i++)
+                fprintf(stderr, " %08X", *(const uint32_t *)(uintptr_t)(esp + i * 4));
+        fprintf(stderr, "\n");
+    }
+#else
     fprintf(stderr, "         (host stack not available on this host)\n");
+#endif
 #endif
 }
 
@@ -2989,13 +3021,34 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 span = XBOX_CONTIG_BASE;
             span -= NATIVE_FLOOR;
             int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if !defined(__ORBIS__)
+            /* PS4: musl's Linux flag values; a hint alone maps exact there. */
 #ifdef MAP_NORESERVE
             mflags |= MAP_NORESERVE;
 #endif
 #ifdef MAP_FIXED_NOREPLACE
             mflags |= MAP_FIXED_NOREPLACE;
 #endif
+#endif
+#if defined(__ORBIS__)
+            /* PS4: an anonymous mmap is flexible memory even at PROT_NONE,
+             * and 2 GB of it is refused (EINVAL). Reserve address space
+             * only; the views below map over it with MAP_FIXED. */
+            void *r = want;
+            {
+                extern int32_t sceKernelReserveVirtualRange(void **, size_t, int32_t, size_t);
+                int32_t e = sceKernelReserveVirtualRange(&r, span, 0x10 /* FIXED */, 0);
+                (void)mflags;
+                if (e != 0) {
+                    fprintf(stderr, "xbox_MemoryLayoutInit: native: reserving %#zx bytes"
+                            " at %p: error %#x\n", span, want, (unsigned)e);
+                    r = MAP_FAILED;
+                    errno = ENOMEM;
+                }
+            }
+#else
             void *r = mmap(want, span, PROT_NONE, mflags, -1, 0);
+#endif
             if (r != want) {
                 fprintf(stderr, "xbox_MemoryLayoutInit: native: cannot reserve"
                         " guest 0x%08X..0xFFFFFFFF at its own address (%s)\n",
@@ -3637,7 +3690,7 @@ table_mapped:
 #else
         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
         g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(XBOX_HOST_X64_FAULTS)
         if (g_nv2a_memory)
             nv2a_split_views((void *)nv2a_native);
 #endif
@@ -3881,7 +3934,22 @@ table_mapped:
         uint64_t tiled_lo = XBOX_TILED_BASE;
         uint64_t tiled_hi = tiled_lo + xbox_TiledApertureSize();
 
-        for (int m = 0; m < XBOX_NUM_MIRRORS; m++) {
+        int n_mirrors = XBOX_NUM_MIRRORS;
+#if defined(__ORBIS__)
+        /* PS4: every view of the RAM object is charged as flexible memory
+         * of its own (four mirrors took 256 MB of the app's ~440), and the
+         * tiled aperture and Vulkan then had none left. One by default: the
+         * first mirror is the physical name of heap RAM (xbox_PhysRamName),
+         * and without it the USB controller resolved a heap descriptor as a
+         * contiguous one and wrote over a title's objects. */
+        {
+            const char *e = getenv("RECOMP_RAM_MIRRORS");
+            n_mirrors = e ? atoi(e) : 1;
+            if (n_mirrors < 0) n_mirrors = 0;
+            if (n_mirrors > XBOX_NUM_MIRRORS) n_mirrors = XBOX_NUM_MIRRORS;
+        }
+#endif
+        for (int m = 0; m < n_mirrors; m++) {
             /* From guest 0 on the host: natively the base view starts at
              * 0x10000, so g_memory_base is not it. */
             uintptr_t mirror_base = (uintptr_t)g_memory_offset + XBOX_MAP_START +
@@ -4114,7 +4182,7 @@ void xbox_MemoryLayoutShutdown(void)
         g_nv2a_ack_thread = NULL;
     }
     if (g_nv2a_memory) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(XBOX_HOST_X64_FAULTS)
         if (g_nv2a_guest_view) {
             munmap(g_nv2a_guest_view, XBOX_NV2A_SIZE);
             munmap(g_nv2a_memory, XBOX_NV2A_SIZE);
@@ -5379,7 +5447,7 @@ static int mmio_access(uint32_t va, int size, int is_write, uint64_t *val)
             return 1;
         }
 #if !defined(_WIN32) && (defined(__aarch64__) \
-        || (defined(__x86_64__) && defined(__linux__)))
+        || defined(XBOX_HOST_X64_FAULTS))
         /* The page stays PROT_READ for the native fault path: open it for
          * the store, exactly as xbox_Ac97PosixFault does. */
         while (__atomic_exchange_n(&g_ac97_posix_lock, 1, __ATOMIC_ACQUIRE))
