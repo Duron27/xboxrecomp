@@ -411,6 +411,9 @@ typedef struct w32_object {
     int             fd;
     SIZE_T          map_size;
     char           *file_path;
+#if defined(__ORBIS__)
+    int64_t         dmem;       /* file mapping in direct memory: its offset, else -1 */
+#endif
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -645,6 +648,12 @@ static void obj_release(w32_object *o)
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
+#if defined(__ORBIS__)
+        if (o->dmem >= 0) {
+            extern int32_t sceKernelReleaseDirectMemory(off_t, size_t);
+            sceKernelReleaseDirectMemory((off_t)o->dmem, o->map_size);
+        }
+#endif
     } else if (o->kind == K_WAITABLE_TIMER) {
         /* Waitable timers: no special cleanup needed */
     }
@@ -2340,12 +2349,90 @@ static int anon_map_fd(const char *name)
 #endif
 }
 
+#if defined(__ORBIS__)
+/* PS4: file mappings live in direct memory. A shared-memory object's views
+ * are each charged to the app's small flexible-memory pool (~448 MB), so the
+ * Xbox layout -- RAM, a mirror, the contiguous window, the tiled aperture --
+ * used about 350 MB of it and left the host under 100 MB: the GPU executor's
+ * arrays failed to allocate in Morrowind's game image and nothing drew.
+ * Direct memory comes from the multi-GB game budget, and every
+ * sceKernelMapDirectMemory view of one allocation aliases it at no extra
+ * charge. Native execution needs the views executable: checked once, and
+ * without that (or with RECOMP_PS4_SHM_MAP=1) the shared-memory path stays. */
+int32_t sceKernelAllocateDirectMemory(off_t, off_t, size_t, size_t, int32_t, off_t *);
+int32_t sceKernelMapDirectMemory(void **, size_t, int32_t, int32_t, off_t, size_t);
+int32_t sceKernelReleaseDirectMemory(off_t, size_t);
+size_t  sceKernelGetDirectMemorySize(void);
+#define PS4_DMEM_ALIGN   (64u << 10)
+#define PS4_PROT_CPU_RW  0x03
+#define PS4_MAP_FIXED    0x10
+
+static int ps4_dmem_usable(void)
+{
+    static int ok = -1;
+    if (ok >= 0)
+        return ok;
+    ok = 0;
+    {
+        const char *e = getenv("RECOMP_PS4_SHM_MAP");
+        off_t phys = 0;
+        void *a = NULL;
+        if (e && e[0] == '1')
+            return ok;
+        if (sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), PS4_DMEM_ALIGN,
+                                          PS4_DMEM_ALIGN, 0 /* WB_ONION */, &phys) != 0)
+            return ok;
+        if (sceKernelMapDirectMemory(&a, PS4_DMEM_ALIGN, PS4_PROT_CPU_RW, 0, phys, PS4_DMEM_ALIGN) == 0) {
+            /* Executable always: the native loader runs guest code here. */
+            ok = mprotect(a, PS4_DMEM_ALIGN, PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+            munmap(a, PS4_DMEM_ALIGN);
+        }
+        sceKernelReleaseDirectMemory(phys, PS4_DMEM_ALIGN);
+    }
+    fprintf(stderr, "[w32] file mappings in %s memory\n", ok ? "direct" : "shared (flexible)");
+    return ok;
+}
+
+static HANDLE ps4_dmem_mapping(SIZE_T size)
+{
+    off_t phys = 0;
+    w32_object *o;
+    size = (size + PS4_DMEM_ALIGN - 1) & ~(SIZE_T)(PS4_DMEM_ALIGN - 1);
+    if (!ps4_dmem_usable()
+        || sceKernelAllocateDirectMemory(0, (off_t)sceKernelGetDirectMemorySize(), size,
+                                         PS4_DMEM_ALIGN, 0 /* WB_ONION */, &phys) != 0)
+        return NULL;
+    {
+        /* Zeroed, as a shared-memory object starts: direct memory need not. */
+        void *z = NULL;
+        if (sceKernelMapDirectMemory(&z, size, PS4_PROT_CPU_RW, 0, phys, PS4_DMEM_ALIGN) != 0) {
+            sceKernelReleaseDirectMemory(phys, size);
+            return NULL;
+        }
+        memset(z, 0, size);
+        munmap(z, size);
+    }
+    o = obj_alloc(K_FILEMAP);
+    o->fd = -1;
+    o->dmem = (int64_t)phys;
+    o->map_size = size;
+    return obj_handle(o);
+}
+#endif
+
 HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name)
 {
     (void)file; (void)sa; (void)protect;
     SIZE_T size = ((SIZE_T)maxSizeHigh << 32) | maxSizeLow;
     if (size == 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+#if defined(__ORBIS__)
+    {
+        HANDLE h = ps4_dmem_mapping(size);
+        if (h)
+            return h;
+    }
+#endif
 
     int fd = anon_map_fd(name);
     if (fd < 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -2358,6 +2445,9 @@ HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
     w32_object *o = obj_alloc(K_FILEMAP);
     o->fd       = fd;
     o->map_size = size;
+#if defined(__ORBIS__)
+    o->dmem     = -1;
+#endif
     return obj_handle(o);
 }
 
@@ -2409,6 +2499,23 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
 #endif
     }
 
+#if defined(__ORBIS__)
+    if (o->dmem >= 0) {
+        void *a = baseAddr;
+        (void)flags; (void)placeholder;
+        if (off < 0 || (SIZE_T)off + len > o->map_size
+            || sceKernelMapDirectMemory(&a, len, PS4_PROT_CPU_RW, baseAddr ? PS4_MAP_FIXED : 0,
+                                        (off_t)o->dmem + off, baseAddr ? 0 : PS4_DMEM_ALIGN) != 0
+            || (baseAddr && a != baseAddr)) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+        if (prot != (PROT_READ | PROT_WRITE))
+            mprotect(a, len, prot);
+        view_register(a, len);
+        return a;
+    }
+#endif
     void *p = mmap(baseAddr, len, prot, flags, o->fd, off);
     if (p == MAP_FAILED) {
         /* A failed MAP_FIXED leaves the placeholder where it was. Nothing has

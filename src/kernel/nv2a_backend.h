@@ -134,6 +134,14 @@ typedef struct {
     float             aa_sx, aa_sy;
     uint32_t          fog_enable, fog_mode;
     float             fog_param[2];
+    /* Non-NULL: a fixed-function batch (Nv2aBackend.gpu_ffp), not a program.
+     * program/constants are unused; ffp_f and ffp_k are the fixed-function
+     * state packed in the program block's layout (nv2a_pb_exec.c
+     * ffp_pack_state), and the inputs are gathered with fixed-function
+     * meaning: v0 position, v1 weights, v2 normal, v3 diffuse, v4 specular,
+     * v5 fog coordinate, v9..v12 texture coordinates. */
+    const float     (*ffp_f)[4];        /* 192 */
+    const uint32_t  (*ffp_k)[4];        /* 136 */
 } Nv2aVshBatch;
 
 typedef struct {
@@ -161,7 +169,7 @@ typedef struct {
 
 /* RECOMP_GPU_PROF=1: where the GPU thread's time goes, nanoseconds summed,
  * printed with each [GPU] report (nv2a_pb_exec.c). */
-enum { NV2A_PROF_WALK, NV2A_PROF_VSH, NV2A_PROF_DRAW, NV2A_PROF_PRESENT, NV2A_PROF_FLIP, NV2A_PROF_XFORM, NV2A_PROF_XFORM_N, NV2A_PROF_N };
+enum { NV2A_PROF_WALK, NV2A_PROF_VSH, NV2A_PROF_DRAW, NV2A_PROF_PRESENT, NV2A_PROF_FLIP, NV2A_PROF_XFORM, NV2A_PROF_XFORM_N, NV2A_PROF_BATCH, NV2A_PROF_N };
 extern uint64_t g_nv2a_prof[NV2A_PROF_N];
 int nv2a_prof_on(void);
 
@@ -208,6 +216,8 @@ typedef struct {
     void (*report_poll)(void);
     /* Nonzero: draw() takes Nv2aBatch.vsh batches. */
     int gpu_vertex_programs;
+    /* Nonzero: it also takes fixed-function ones (Nv2aVshBatch.ffp_f). */
+    int gpu_ffp;
 } Nv2aBackend;
 
 /* Register (or, with NULL, remove) the back end. Call before the title starts

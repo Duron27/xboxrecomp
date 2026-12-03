@@ -240,12 +240,14 @@ static struct {
     uint32_t sets_used;
     VkShaderModule vs;
     VkShaderModule vs_prog;     /* the vertex program interpreter */
+    VkShaderModule vs_ffp;      /* fixed function (Nv2aVshBatch.ffp_f) */
     /* The last binding-9 block uploaded, and where, this epoch: titles draw
      * many batches with the same program and constants. */
     Nv2aVkVshUniforms vsh_last;
     VkDeviceSize vsh_last_off;
     uint32_t vsh_last_epoch;
     int vsh_last_valid;
+    size_t vsh_last_size;           /* bytes of vsh_last in use: program or FFP block */
     VkFormat zfmt;
 
     /* Render passes: [colour format index][has depth]. */
@@ -1127,6 +1129,12 @@ static int init_device(void)
         V.vs_prog = make_module(nv2a_vk_vertex_program_source(), 0);
     if (!V.vs_prog)
         fprintf(stderr, "[nv2a-vk] vertex program shader failed: programs run on the CPU\n");
+    /* RECOMP_VK_CPU_FFP=1: fixed function on the CPU, as when the shader fails */
+    if (V.vs_prog && (!getenv("RECOMP_VK_CPU_FFP") || atoi(getenv("RECOMP_VK_CPU_FFP")) == 0)) {
+        V.vs_ffp = make_module(nv2a_vk_vertex_ffp_source(), 0);
+        if (!V.vs_ffp)
+            fprintf(stderr, "[nv2a-vk] fixed-function shader failed: fixed function runs on the CPU\n");
+    }
 
     /* The texture an unbound stage samples: white, as the CPU path's
      * failed fetch reads. */
@@ -2467,7 +2475,7 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
     memset(st, 0, sizeof st);
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    st[0].module = k->vsh ? V.vs_prog : V.vs;
+    st[0].module = k->vsh == 2 ? V.vs_ffp : k->vsh ? V.vs_prog : V.vs;
     st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st[1].module = V.shaders[k->shader].mod;
@@ -2736,7 +2744,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     VkRenderPass rp;
     float pc[4], blend[4];
     uint32_t i, k, uoff32;
-    const Nv2aVshBatch *vsh = V.vs_prog ? b->vsh : NULL;
+    const Nv2aVshBatch *vsh = V.vs_prog && (!b->vsh || !b->vsh->ffp_f || V.vs_ffp) ? b->vsh : NULL;
     int si, zi, st, has_rc = b->combiner && (b->full || vsh);
     VkDeviceSize vbytes = vsh ? (VkDeviceSize)vsh->ninputs * 256 + (VkDeviceSize)vsh->nindices * 4 + 16
                               : (VkDeviceSize)b->count * sizeof(GpuVert);
@@ -2867,7 +2875,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
         pk.blend_eq = rs->blend_eq;
     }
     pk.color_mask = rs->color_mask & 0x01010101u;
-    pk.vsh = vsh != NULL;
+    pk.vsh = vsh ? (vsh->ffp_f ? 2u : 1u) : 0u;
     if (zi >= 0) {
         pk.depth_test = rs->depth_test_enable;
         pk.depth_func = rs->depth_test_enable ? rs->depth_func : 0;
@@ -2885,22 +2893,37 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
      * Uploaded again only when it changed this epoch -- titles draw many
      * batches with the same program and constants. */
     static Nv2aVkVshUniforms vu;
+    static Nv2aVkFfpUniforms fu;
+    const void *vsrc = &vu;
+    size_t vsz = sizeof vu;
     void *vm = NULL;
     int vsh_new = 0;
     if (vsh) {
         uint32_t ninstr = vsh->ninstr > 136 ? 136 : vsh->ninstr;
-        memset(&vu, 0, sizeof vu);
-        memcpy(vu.c, vsh->constants, sizeof vu.c);
-        memcpy(vu.prog, vsh->program, (size_t)ninstr * 16);
-        vu.p0[0] = vsh->aa_sx;
-        vu.p0[1] = vsh->aa_sy;
-        vu.p0[2] = (float)ninstr;
-        vu.p0[3] = vsh->fog_enable ? 1.0f : 0.0f;
-        vu.p1[0] = (float)vsh->fog_mode;
-        vu.p1[1] = vsh->fog_param[0];
-        vu.p1[2] = vsh->fog_param[1];
+        float *p0, *p1;
+        if (vsh->ffp_f) {                       /* fixed function: its own block */
+            memcpy(fu.f, vsh->ffp_f, sizeof fu.f);
+            memcpy(fu.k, vsh->ffp_k, sizeof fu.k);
+            p0 = fu.p0; p1 = fu.p1;
+            vsrc = &fu;
+            vsz = sizeof fu;
+            ninstr = 0;
+        } else {
+            memset(&vu, 0, sizeof vu);
+            memcpy(vu.c, vsh->constants, sizeof vu.c);
+            memcpy(vu.prog, vsh->program, (size_t)ninstr * 16);
+            p0 = vu.p0; p1 = vu.p1;
+        }
+        p0[0] = vsh->aa_sx;
+        p0[1] = vsh->aa_sy;
+        p0[2] = (float)ninstr;
+        p0[3] = vsh->fog_enable ? 1.0f : 0.0f;
+        p1[0] = (float)vsh->fog_mode;
+        p1[1] = vsh->fog_param[0];
+        p1[2] = vsh->fog_param[1];
+        p1[3] = 0.0f;
         vsh_new = !(V.vsh_last_valid && V.vsh_last_epoch == V.epoch
-                    && !memcmp(&vu, &V.vsh_last, sizeof vu));
+                    && V.vsh_last_size == vsz && !memcmp(vsrc, &V.vsh_last, vsz));
         vshoff = V.vsh_last_off;
     }
 
@@ -2908,7 +2931,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     gv = (GpuVert *)ring_take(&V.vbuf, vbytes, 16, &voff);
     um = ring_take(&V.ubuf, sizeof un, V.props.limits.minUniformBufferOffsetAlignment, &uoff);
     if (vsh_new)
-        vm = ring_take(&V.ubuf, sizeof vu, V.props.limits.minUniformBufferOffsetAlignment, &vshoff);
+        vm = ring_take(&V.ubuf, vsz, V.props.limits.minUniformBufferOffsetAlignment, &vshoff);
     if (!gv || !um || (vsh_new && !vm) || V.sets_used == MAX_SETS) {
         if (!sync() || !begin_cmd())
             return;
@@ -2916,7 +2939,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
         um = ring_take(&V.ubuf, sizeof un,
                        V.props.limits.minUniformBufferOffsetAlignment, &uoff);
         if (vsh) {                     /* the sync started a new epoch */
-            vm = ring_take(&V.ubuf, sizeof vu,
+            vm = ring_take(&V.ubuf, vsz,
                            V.props.limits.minUniformBufferOffsetAlignment, &vshoff);
             if (!vm)
                 return;
@@ -2934,8 +2957,9 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
         memcpy((uint8_t *)gv + (size_t)vsh->ninputs * 256, vsh->indices,
                (size_t)vsh->nindices * 4);
         if (vm) {
-            memcpy(vm, &vu, sizeof vu);
-            V.vsh_last = vu;
+            memcpy(vm, vsrc, vsz);
+            memcpy(&V.vsh_last, vsrc, vsz);
+            V.vsh_last_size = vsz;
             V.vsh_last_off = vshoff;
             V.vsh_last_epoch = V.epoch;
             V.vsh_last_valid = 1;
@@ -3002,7 +3026,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     w[1].pBufferInfo = &bi;
     bi9.buffer = V.ubuf.buf;
     bi9.offset = 0;
-    bi9.range = sizeof(Nv2aVkVshUniforms);
+    bi9.range = vsz;
     w[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w[3].dstSet = set;
     w[3].dstBinding = 9;
@@ -3094,6 +3118,7 @@ static void vk_present_sync(void)
     static double tf, vprev[VT_N], worst, wv[VT_N];
     static uint64_t up_prev, wup;
     static unsigned long100, long250;
+    static unsigned s_hist[7];
 
     if (!V.ready)
         return;
@@ -3109,10 +3134,19 @@ static void vk_present_sync(void)
         double t = now_s(), dt = tf ? t - tf : 0;
         int k;
         if (dt > 0.100) long100++;
+        if (dt > 0.500)
+            fprintf(stderr, "[nv2a-vk] stall: %.0f ms between presents, ended at monotonic %.3f\n",
+                    dt * 1e3, t);
         if (dt > 0.250) {
             extern void xbox_stall_report(double, double) __attribute__((weak));
             if (long250++ < 3 && xbox_stall_report)
                 xbox_stall_report(tf, t);
+        }
+        if (tf) {                      /* frame-interval histogram, ms */
+            static const double edge[6] = { 0.020, 0.030, 0.036, 0.045, 0.060, 0.100 };
+            int h = 0;
+            while (h < 6 && dt >= edge[h]) h++;
+            s_hist[h]++;
         }
         if (dt > worst) {
             worst = dt;
@@ -3129,6 +3163,9 @@ static void vk_present_sync(void)
                 " decode %.0f surface hash %.0f display %.0f), frames over 100 ms %u, over 250 ms %u\n",
                 worst * 1e3, (unsigned long long)wup, wv[VT_SUBMIT] * 1e3, wv[VT_TEXHASH] * 1e3,
                 wv[VT_DECODE] * 1e3, wv[VT_REFRESH] * 1e3, wv[VT_DISPLAY] * 1e3, long100, long250);
+        fprintf(stderr, "[nv2a-vk] frame intervals: <20ms %u, 20-30 %u, 30-36 %u, 36-45 %u, 45-60 %u, 60-100 %u, >100 %u\n",
+                s_hist[0], s_hist[1], s_hist[2], s_hist[3], s_hist[4], s_hist[5], s_hist[6]);
+        memset(s_hist, 0, sizeof s_hist);
         worst = 0;
         long100 = long250 = 0;
         fprintf(stderr, "[nv2a-vk] %u frames, %.1f fps: %llu draws %llu tris, %llu syncs, "
@@ -3344,6 +3381,7 @@ int nv2a_vk_register(void)
     if (!ensure())
         return 0;
     s_vk_backend.gpu_vertex_programs = V.vs_prog != VK_NULL_HANDLE;
+    s_vk_backend.gpu_ffp = V.vs_ffp != VK_NULL_HANDLE;
     nv2a_backend_register_with_present_sync(&s_vk_backend, vk_present_sync);
     nv2a_backend_set_full_only(1);
     return 1;

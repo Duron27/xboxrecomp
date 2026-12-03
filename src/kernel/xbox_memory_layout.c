@@ -1708,6 +1708,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         counter_mirrors_tick();
         frame_counters_tick();
         framebuffer_probe_tick();
+        {
+            extern void nv2a_pb_exec_report_tick(void);
+            nv2a_pb_exec_report_tick();     /* pending visibility reports */
+        }
 
         /* Which framebuffer the display would be scanning out.
          *

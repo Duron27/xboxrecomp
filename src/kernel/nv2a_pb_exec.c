@@ -3660,6 +3660,13 @@ static int raster_pool_size(void)
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
         int n, k;
         init = 1;
+#if defined(__ORBIS__)
+        /* OpenOrbis's musl counts CPUs with Linux's sched_getaffinity, which
+         * the PS4's FreeBSD kernel does not have: it reports 1. A PS4 title
+         * gets six cores (0-5). */
+        if (cpus <= 1)
+            cpus = 6;
+#endif
         /* Same policy as the Windows branch: leave a few cores for the title
          * and the host unless the variable says otherwise. */
         n = e ? atoi(e) : (int)(cpus > 0 ? cpus : 1) - 4;
@@ -3669,6 +3676,8 @@ static int raster_pool_size(void)
 #endif
         if (n < 1) n = 1;
         if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
+        fprintf(stderr, "[GPU] worker pool: %d thread(s) (%ld CPUs reported%s)\n",
+                n, cpus, e ? ", RECOMP_RASTER_THREADS" : "");
         s_pool.n = n;
         if (n > 1) {
             pthread_mutex_init(&s_pool.lock, NULL);
@@ -4116,10 +4125,10 @@ static int transform_vertex_(uint32_t index, Nv2aVshOutput *out);
  * timed under RECOMP_GPU_PROF: "xform" in the [GPU] prof line. */
 static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
 {
-    uint64_t t = PROF_T0();
-    int ok = transform_vertex_(index, out);
-    if (t) { PROF_ADD(NV2A_PROF_XFORM, t); g_nv2a_prof[NV2A_PROF_XFORM_N]++; }
-    return ok;
+    /* Not timed per vertex: two clock reads a vertex cost more than the
+     * transform on the PS4, where clock_gettime is a kernel call. The batch
+     * loop in raster_batch_program is timed instead. */
+    return transform_vertex_(index, out);
 }
 
 static int transform_vertex_(uint32_t index, Nv2aVshOutput *out)
@@ -4260,6 +4269,118 @@ static int executor_alloc(void)
     return 0;
 }
 
+/* Fixed function on the back end's GPU (Nv2aBackend.gpu_ffp): the state
+ * ffp_vertex reads, packed in the vertex-program block's layout -- vec4s:
+ *   0-3 composite rows, 4-19 modelview 0..3 rows, 20 viewport offset (c[59]),
+ *   21 scene ambient, 22 colour-material colour (0x03A8) + material alpha,
+ *   24+4i light i: ambient, diffuse, direction or position, (att0 att1 att2
+ *   range), 56+4s+c texgen plane, 72+4s+r texture matrix row, 88 fog plane;
+ * uvec4s: 0 (skin mode, light mask, colour material, fog generation),
+ *   1 (lighting, attribute presence bits, flip normals, texgen in use),
+ *   2+s texgen S T R Q of stage s, 6 texture matrix enables.
+ * The shader (nv2a_vk_shader.c s_vs_ffp) is ffp_vertex in GLSL. */
+static float    s_ffp_f[192][4];
+static uint32_t s_ffp_k[136][4];
+static const VertexAttr *s_ffp_color, *s_ffp_tc0;
+static uint32_t s_ffp_need;     /* which inputs the gather reads (bits as presence) */
+
+static int ffp_attr_present(const VertexAttr *a)
+{
+    return a->size && a->stride && (s_gpu.inline_active || a->offset);
+}
+
+static void ffp_pack_state(void)
+{
+    const float *off = nv2a_vsh_constant(59);
+    uint32_t mode = s_reg[0x0328 / 4], mask = s_reg[0x03BC / 4], pres = 0, tg = 0;
+    int i, st, c;
+
+    if (mode > 6)
+        mode = 0;
+    memcpy(s_ffp_f[0], s_gpu.composite, 16 * sizeof(float));
+    for (i = 0; i < 4; i++)
+        memcpy(s_ffp_f[4 + 4 * i], &s_reg[(0x0480 + 0x40 * i) / 4], 16 * sizeof(float));
+    s_ffp_f[20][0] = off[0]; s_ffp_f[20][1] = off[1]; s_ffp_f[20][2] = off[2]; s_ffp_f[20][3] = 0;
+    for (c = 0; c < 3; c++) {
+        s_ffp_f[21][c] = reg_f(0x0A10 + 4 * (uint32_t)c);
+        s_ffp_f[22][c] = reg_f(0x03A8 + 4 * (uint32_t)c);
+    }
+    s_ffp_f[21][3] = 0;
+    s_ffp_f[22][3] = reg_f(0x03B4);
+    for (i = 0; i < 8; i++) {
+        uint32_t b = 0x1000 + (uint32_t)i * 0x80, kind = (mask >> (2 * i)) & 3;
+        if (!kind)
+            continue;
+        for (c = 0; c < 3; c++) {
+            s_ffp_f[24 + 4 * i][c] = reg_f(b + 4 * (uint32_t)c);
+            s_ffp_f[25 + 4 * i][c] = reg_f(b + 0x0C + 4 * (uint32_t)c);
+            s_ffp_f[26 + 4 * i][c] = reg_f((kind == 1 ? b + 0x34 : b + 0x5C) + 4 * (uint32_t)c);
+        }
+        s_ffp_f[27 + 4 * i][0] = reg_f(b + 0x68);
+        s_ffp_f[27 + 4 * i][1] = reg_f(b + 0x6C);
+        s_ffp_f[27 + 4 * i][2] = reg_f(b + 0x70);
+        s_ffp_f[27 + 4 * i][3] = reg_f(b + 0x24);
+    }
+    for (st = 0; st < 4; st++) {
+        uint32_t tm = s_reg[(0x0420 + 4u * st) / 4], any = 0;
+        for (c = 0; c < 4; c++) {
+            s_ffp_k[2 + st][c] = s_reg[(0x03C0 + 16u * st + 4u * c) / 4];
+            any |= s_ffp_k[2 + st][c];
+        }
+        s_ffp_k[6][st] = tm;
+        if (tm || any) {
+            tg = 1;
+            for (c = 0; c < 4; c++) {
+                memcpy(s_ffp_f[56 + 4 * st + c], &s_reg[(0x0840 + 64u * st + 16u * c) / 4], 16);
+                memcpy(s_ffp_f[72 + 4 * st + c], &s_reg[(0x06C0 + 64u * st + 16u * c) / 4], 16);
+            }
+        }
+    }
+    memcpy(s_ffp_f[88], &s_reg[0x09D0 / 4], 16);
+
+    s_ffp_color = color_attr();
+    s_ffp_tc0 = texcoord_attr();
+    if (ffp_attr_present(s_ffp_color)) pres |= 1u << 3;
+    if (ffp_attr_present(&s_gpu.attr[4])) pres |= 1u << 4;
+    if (ffp_attr_present(&s_gpu.attr[5])) pres |= 1u << 5;
+    s_ffp_k[0][0] = mode;
+    s_ffp_k[0][1] = mask;
+    s_ffp_k[0][2] = s_reg[0x0298 / 4];
+    s_ffp_k[0][3] = s_reg[0x02A0 / 4];
+    s_ffp_k[1][0] = s_reg[0x0314 / 4] != 0;
+    s_ffp_k[1][1] = pres;
+    s_ffp_k[1][2] = (uint32_t)ffp_flip_normals();
+    s_ffp_k[1][3] = tg;
+    /* What the gather must read: the weights for skinning, the normal for
+     * lighting or texgen, specular / fog coordinate for fog generation. */
+    s_ffp_need = (mode ? 1u << 1 : 0) | (s_ffp_k[1][0] || tg ? 1u << 2 : 0)
+               | (s_gpu.fog_enable ? (1u << 4) | (1u << 5) : 0);
+}
+
+/* One vertex's inputs with fixed-function meaning; an absent array reads
+ * 0,0,0,1 (fetch_attr) and its presence bit says so, except the normal,
+ * which reads the current value as ffp_fetch does. */
+static void ffp_gather(uint32_t ix, float (*v)[4])
+{
+    int st;
+
+    fetch_attr(&s_gpu.attr[0], ix, v[0]);
+    if (s_ffp_need & (1u << 1))
+        fetch_attr(&s_gpu.attr[1], ix, v[1]);
+    if (s_ffp_need & (1u << 2)) {
+        v[2][0] = 0; v[2][1] = 0; v[2][2] = 1; v[2][3] = 0;
+        ffp_fetch(2, ix, v[2]);
+    }
+    fetch_attr(s_ffp_color, ix, v[3]);
+    if (s_ffp_need & (1u << 4))
+        fetch_attr(&s_gpu.attr[4], ix, v[4]);
+    if (s_ffp_need & (1u << 5))
+        fetch_attr(&s_gpu.attr[5], ix, v[5]);
+    fetch_attr(s_ffp_tc0, ix, v[9]);
+    for (st = 1; st < 4; st++)
+        fetch_attr(&s_gpu.attr[9 + st], ix, v[9 + st]);
+}
+
 static int raster_batch_program_gpu(void)
 {
     static int off = -1;
@@ -4273,9 +4394,22 @@ static int raster_batch_program_gpu(void)
         const char *e = getenv("RECOMP_VK_CPU_VSH");
         off = e && e[0] == '1';
     }
+    static int ffp_off = -1;
+    int ffp;
+    if (ffp_off < 0) {
+        const char *e = getenv("RECOMP_VK_CPU_FFP");
+        ffp_off = e && e[0] == '1';
+    }
     if (off || !backend_draws() || !s_backend->gpu_vertex_programs
-        || !batch_uses_program() || nv2a_vsh_cxt_write() || s_ftrace == 2
-        || s_bcount || n < 3)
+        || s_ftrace == 2 || s_bcount || n < 3)
+        return 0;
+    if (batch_uses_program())
+        ffp = 0;
+    else if (batch_is_ffp() && s_backend->gpu_ffp && !ffp_off)
+        ffp = 1;
+    else
+        return 0;
+    if (!ffp && nv2a_vsh_cxt_write())
         return 0;
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES: case NV_PRIM_TRIANGLE_STRIP:
@@ -4285,7 +4419,10 @@ static int raster_batch_program_gpu(void)
     default:
         return 0;
     }
-    if (!nv2a_vsh_program_span(&prog, &ninstr, &consts))
+    if (ffp) {
+        prog = NULL; ninstr = 0; consts = NULL;
+        ffp_pack_state();
+    } else if (!nv2a_vsh_program_span(&prog, &ninstr, &consts))
         return 0;
     if (!gv_vin) {
         s_executor_lazy = 1;
@@ -4307,12 +4444,15 @@ static int raster_batch_program_gpu(void)
             gv_slot[i] = gv_where[ix];
             continue;
         }
-        for (a = 0; a < NV2A_VSH_INPUTS; a++) {
-            if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
-                memcpy(gv_vin[nu][a], s_gpu.imm_attr[a], sizeof gv_vin[nu][a]);
-            else
-                fetch_attr(&s_gpu.attr[a], ix, gv_vin[nu][a]);
-        }
+        if (ffp)
+            ffp_gather(ix, gv_vin[nu]);
+        else
+            for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+                if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
+                    memcpy(gv_vin[nu][a], s_gpu.imm_attr[a], sizeof gv_vin[nu][a]);
+                else
+                    fetch_attr(&s_gpu.attr[a], ix, gv_vin[nu][a]);
+            }
         gv_slot[i] = nu;
         if (ix < 65536) {
             gv_stamp[ix] = batch_id;
@@ -4368,6 +4508,8 @@ static int raster_batch_program_gpu(void)
     vb.fog_mode = s_gpu.fog_mode;
     vb.fog_param[0] = s_gpu.fog_param[0];
     vb.fog_param[1] = s_gpu.fog_param[1];
+    vb.ffp_f = ffp ? (const float (*)[4])s_ffp_f : NULL;
+    vb.ffp_k = ffp ? (const uint32_t (*)[4])s_ffp_k : NULL;
     s_gpu.batches_program++;
     s_gpu.verts_program += n;
     if (s_gpu.texs[0].valid)
@@ -4431,11 +4573,15 @@ static void raster_batch_program(void)
             const char *e = getenv("RECOMP_FFP_MT");
             ffp_mt = !e || atoi(e) != 0;
         }
-        if (nu >= NV_XF_MT_MIN
-                && (batch_uses_program() ? !nv2a_vsh_cxt_write() : ffp_mt))
-            pool_run(xf_transform_job);
-        else
-            xf_transform_job(0, 1);
+        {
+            uint64_t t = PROF_T0();
+            if (nu >= NV_XF_MT_MIN
+                    && (batch_uses_program() ? !nv2a_vsh_cxt_write() : ffp_mt))
+                pool_run(xf_transform_job);
+            else
+                xf_transform_job(0, 1);
+            if (t) { PROF_ADD(NV2A_PROF_XFORM, t); g_nv2a_prof[NV2A_PROF_XFORM_N] += nu; }
+        }
         if (s_xf_failed) {
             return;
         }
@@ -4809,7 +4955,9 @@ static void draw_primitive(void)
     {
         uint32_t t0 = s_gpu.tris_drawn;
         uint64_t p0 = s_gpu.pixels;
+        uint64_t tb = PROF_T0();
         raster_batch();
+        PROF_ADD(NV2A_PROF_BATCH, tb);
         if (s_ftrace == 2) {
             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
@@ -5513,6 +5661,19 @@ void nv2a_pb_exec_backend_sync(void)
     if (on && backend_draws() && s_backend_present_sync)
         s_backend_present_sync();
     if (backend_draws() && s_backend->report_poll)
+        s_backend->report_poll();
+}
+
+/* Visibility reports still pending in the back end, from every pass of the
+ * GPU thread's loop. A title that waits for one (XDK D3D's
+ * GetVisibilityTestResult loops while the test is incomplete) kicks once and
+ * then only reads the report slot, so the poll on the kick above never comes
+ * again: the GPU thread sat idle with the answer ready, and Morrowind froze
+ * for two seconds at a time until something else polled. The hardware writes
+ * a report as soon as the GPU gets there; this is that. */
+void nv2a_pb_exec_report_tick(void)
+{
+    if (s_exec_inited && backend_draws() && s_backend->report_poll)
         s_backend->report_poll();
 }
 
@@ -6395,11 +6556,12 @@ void nv2a_pb_exec_report(void)
         uint64_t now_ns = xbox_HostNowNs();
         if (last_ns && now_ns > last_ns) {
             double span = (double)(now_ns - last_ns) / 100.0;   /* percent */
-            fprintf(stderr, "[GPU] prof: walk %.1f%% (vsh on CPU %.1f%%, draw %.1f%%, present sync %.1f%%, flip %.1f%%, xform %.1f%% for %llu vertices) of %.2f s\n",
+            fprintf(stderr, "[GPU] prof: walk %.1f%% (vsh on CPU %.1f%%, draw %.1f%%, present sync %.1f%%, flip %.1f%%, xform %.1f%% for %llu vertices; batch total %.1f%%) of %.2f s\n",
                     g_nv2a_prof[NV2A_PROF_WALK] / span, g_nv2a_prof[NV2A_PROF_VSH] / span,
                     g_nv2a_prof[NV2A_PROF_DRAW] / span, g_nv2a_prof[NV2A_PROF_PRESENT] / span,
                     g_nv2a_prof[NV2A_PROF_FLIP] / span, g_nv2a_prof[NV2A_PROF_XFORM] / span,
-                    (unsigned long long)g_nv2a_prof[NV2A_PROF_XFORM_N], (now_ns - last_ns) / 1e9);
+                    (unsigned long long)g_nv2a_prof[NV2A_PROF_XFORM_N],
+                    g_nv2a_prof[NV2A_PROF_BATCH] / span, (now_ns - last_ns) / 1e9);
         }
         memset(g_nv2a_prof, 0, sizeof g_nv2a_prof);
         last_ns = now_ns;

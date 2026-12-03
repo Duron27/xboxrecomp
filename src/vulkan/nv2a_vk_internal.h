@@ -53,6 +53,8 @@ char *nv2a_vk_gen_fragment(const Nv2aVkShaderKey *k);
 const char *nv2a_vk_vertex_source(void);
 /* The vertex shader that runs NV2A vertex programs (Nv2aVshBatch). */
 const char *nv2a_vk_vertex_program_source(void);
+/* The fixed-function vertex shader (Nv2aVshBatch.ffp_f), same block. */
+const char *nv2a_vk_vertex_ffp_source(void);
 
 /* Its uniform block, binding 9 (std140). */
 typedef struct {
@@ -61,6 +63,16 @@ typedef struct {
     float    p0[4];                   /* aa_sx, aa_sy, instructions, fog on */
     float    p1[4];                   /* fog mode, fog param 0, 1 */
 } Nv2aVkVshUniforms;
+
+/* The fixed-function shader's block, binding 9 too (std140): only what
+ * s_vs_ffp reads, so a draw uploads 1.6 KB, not the program block's 5 KB --
+ * fixed-function state changes every draw (each object's matrices). */
+typedef struct {
+    float    f[92][4];
+    uint32_t k[8][4];
+    float    p0[4];
+    float    p1[4];
+} Nv2aVkFfpUniforms;
 
 /* GLSL -> SPIR-V. stage: 0 vertex, 1 fragment. Returns malloc'd words, or
  * NULL with the compiler's log on stderr. */
