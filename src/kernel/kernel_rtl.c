@@ -8,6 +8,7 @@
  */
 
 #include "kernel.h"
+#include "../platform/recomp_log.h"
 /* RECOMP_TLS, and the guest stack pointer the contention report walks. */
 #include "xbox_memory_layout.h"
 #include <stdio.h>
@@ -697,7 +698,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         xbox_cs_note_owner(cs);
         return;
     }
-    if (InterlockedIncrement(&g_cs_contention_reports) <= 16) {
+    if (!recomp_log_quiet() && InterlockedIncrement(&g_cs_contention_reports) <= 16) {
         fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
                         " (held by thread %lu)\n",
                 GetCurrentThreadId(),
@@ -738,7 +739,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         }
     }
     xbox_cs_note_owner(cs);
-    if (g_cs_contention_reports <= 16) {
+    if (!recomp_log_quiet() && g_cs_contention_reports <= 16) {
         fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",
                 GetCurrentThreadId(),
                 xbox_host_to_va(CriticalSection));

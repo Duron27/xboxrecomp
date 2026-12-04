@@ -16,6 +16,7 @@
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
 #include "../platform/host_x64_faults.h"
+#include "../platform/recomp_log.h"
 #include "../net/nvnet.h"
 #include "xbox_memory_layout.h"
 #include "kernel.h"
@@ -3347,7 +3348,7 @@ table_mapped:
                 total_bytes += copy_size;
             }
 
-            fprintf(stderr, "  [%2u] %-12s VA=0x%08X vsize=%-8u raw=0x%08X rsize=%-8u%s\n",
+            RECOMP_VLOG("  [%2u] %-12s VA=0x%08X vsize=%-8u raw=0x%08X rsize=%-8u%s\n",
                     si, sec_name, sec_va, sec_vsize, sec_raw_off, sec_raw_size,
                     (sec_raw_size < sec_vsize) ? " (BSS)" : "");
         }
@@ -4662,6 +4663,8 @@ static void contig_report(const char *what, uint32_t va, uint32_t pages)
         g_contig_t0 = GetTickCount();
     if (++ops > 16 && delta < 512 && (ops & 1023) != 0)
         return;
+    if (recomp_log_quiet())
+        return;
     last_pages = g_contig_pages_in_use;
     fprintf(stderr, "  [CONTIG] t=%.1fs %s 0x%08X %u KB: in use %u KB, "
             "peak %u KB, high-water %u KB (allocs=%u frees=%u)\n",
@@ -5236,7 +5239,8 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
     g_heap_alloc_count++;
     /* Rate-limited: a debug title makes thousands of these and the log is a
      * diagnostic, not a transaction record. */
-    if (g_heap_alloc_count <= 32 || (g_heap_alloc_count % 512) == 0) {
+    if (!recomp_log_quiet()
+        && (g_heap_alloc_count <= 32 || (g_heap_alloc_count % 512) == 0)) {
         fprintf(stderr, "  [HEAP] #%d: size=%u align=%u → 0x%08X..0x%08X (used %u/%u)\n",
                 g_heap_alloc_count, size, alignment, result, result + size,
                 g_heap_next - XBOX_HEAP_BASE,
@@ -5290,7 +5294,7 @@ void xbox_HeapFree(uint32_t xbox_va)
     }
     AcquireSRWLockExclusive(&g_heap_lock);
     frees++;
-    if (frees <= 8) {
+    if (frees <= 8 && !recomp_log_quiet()) {
         fprintf(stderr, "  [HEAP] free #%d va=0x%08X blocks=%d\n",
                 frees, xbox_va, g_heap_block_count);
         fflush(stderr);

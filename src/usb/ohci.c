@@ -7,6 +7,7 @@
  * that decides how the rest gets built.
  */
 #include "../platform/host_x64_faults.h"
+#include "../platform/recomp_log.h"
 #include "ohci.h"
 #include "../platform/mmio_decode.h"
 #include "../platform/mmio_decode_a64.h"
@@ -986,7 +987,7 @@ static void ohci_raise(OhciController *hc, uint32_t source)
     claimed = ohci_call_isr(hc);
     if (s_trace || claimed >= 0) {
         static unsigned n;
-        if (n++ < 20) {
+        if (!recomp_log_quiet() && n++ < 20) {
             fprintf(stderr, "  [OHCI%d] raised %08X -> ISR %s\n",
                     hc->index, source,
                     claimed < 0 ? "not callable" :

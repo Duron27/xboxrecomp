@@ -25,6 +25,7 @@
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
 #include <math.h>
+#include "../platform/recomp_log.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -4933,7 +4934,7 @@ static void draw_primitive(void)
         return;
     s_gpu.draws++;
     if ((s_gpu.draws % 200) == 0)
-        fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+        RECOMP_VLOG("  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
 
     /* How many batches carry coordinates at all, and what range they span.
@@ -5901,7 +5902,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (!seen[subch & 7][mi] && nseen < 400) {
             seen[subch & 7][mi] = 1;
             nseen++;
-            fprintf(stderr, "[GPU] non-3D subch %u method 0x%04X param 0x%08X\n",
+            RECOMP_VLOG("[GPU] non-3D subch %u method 0x%04X param 0x%08X\n",
                     subch, method, param);
         }
         note_unhandled(method, param);
@@ -6565,6 +6566,12 @@ void nv2a_pb_exec_report(void)
         }
         memset(g_nv2a_prof, 0, sizeof g_nv2a_prof);
         last_ns = now_ns;
+    }
+    if (recomp_log_quiet()) {
+        /* Only the fps line above; a surface dump still happens if asked for. */
+        if (!s_flip_dumping)
+            dump_surface_bmp();
+        return;
     }
     flip_hold_report();
     fprintf(stderr, "[GPU] surface 0x%08X pitch %u clip %ux%u+%u+%u"

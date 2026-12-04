@@ -23,6 +23,7 @@
  * through an eventfd. The net thread owns slirp (not thread-safe), walks the
  * rings, and delivers the interrupt the way the OHCI model does. */
 #define _GNU_SOURCE 1
+#include "../platform/recomp_log.h"
 #include "nvnet.h"
 #include "../platform/mmio_decode_x86_64.h"
 #include "../kernel/xbox_memory_layout.h"
@@ -770,7 +771,7 @@ static void deliver_irq(void)
         if (s_trace) {
             static unsigned n;
             if (n++ < 20)
-                fprintf(stderr, "  [NET] irq %08X -> ISR %s\n", REG(NIC_IRQ_STATUS),
+                RECOMP_VLOG("  [NET] irq %08X -> ISR %s\n", REG(NIC_IRQ_STATUS),
                         claimed < 0 ? "not callable" : claimed ? "claimed it" : "declined it");
         }
     }

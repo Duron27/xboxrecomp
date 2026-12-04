@@ -21,6 +21,7 @@
  * method = w & 0x1FFC.
  */
 #include <stdio.h>
+#include "../platform/recomp_log.h"
 #include <stdint.h>
 #include <stddef.h>   /* ptrdiff_t */
 #include <stdlib.h>
@@ -172,7 +173,7 @@ void nv2a_pb_scan_report(void)
 
     if (s_exec_enabled > 0) {
         nv2a_pb_exec_report();
-        fprintf(stderr, "[PB] %u pushbuffer calls followed\n", s_tot_calls);
+        RECOMP_VLOG("[PB] %u pushbuffer calls followed\n", s_tot_calls);
     }
     if (!s_seen_count || !getenv("RECOMP_PB_SCAN"))
         return;

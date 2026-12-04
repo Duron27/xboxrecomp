@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "../platform/recomp_log.h"
 #include "../kernel/guest_vmem.h"
 #include "apu_state.h"
 #include "apu.h"
@@ -294,7 +295,7 @@ static int apu_call_isr(void)
     {
         static unsigned n;
         if (n++ < 3) {
-            fprintf(stderr, "[APU] interrupt delivered to 0x%08X -> %s\n",
+            RECOMP_VLOG("[APU] interrupt delivered to 0x%08X -> %s\n",
                     routine, (g_eax & 1) ? "claimed" : "declined");
             fflush(stderr);
         }

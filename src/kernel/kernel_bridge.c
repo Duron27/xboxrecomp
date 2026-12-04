@@ -26,6 +26,7 @@
  */
 
 #include "kernel.h"
+#include "../platform/recomp_log.h"
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "xbox_memory_layout.h"
@@ -470,7 +471,8 @@ static long kernel_log_budget(void)
 
     if (budget < 0) {
         const char *env = getenv("RECOMP_KERNEL_LOG_BUDGET");
-        budget = env ? strtol(env, NULL, 0) : 200;
+        /* RECOMP_LOG=quiet: none, unless asked for explicitly. */
+        budget = env ? strtol(env, NULL, 0) : recomp_log_quiet() ? 0 : 200;
         if (budget < 0)
             budget = 0;
     }
@@ -1069,7 +1071,7 @@ static void bridge_PsCreateSystemThreadEx(void)
                         && (g_thread_call_count == 0);
     g_thread_call_count++;
 
-    fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X%s\n",
+    RECOMP_VLOG("  [KERNEL] PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X%s\n",
             g_thread_call_count, start_routine, start_context1, start_context2,
             create_suspended ? " suspended" : "");
     fflush(stderr);
@@ -1171,7 +1173,7 @@ static void bridge_PsCreateSystemThreadEx(void)
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, xbox_handle_ptr,
                                               tls_size, create_suspended);
-                    fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
+                    RECOMP_VLOG("  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
                     fflush(stderr);
@@ -1776,7 +1778,7 @@ static void bridge_free_guest_pages(uint32_t base_ptr, uint32_t size_ptr,
             || (free_type == BRIDGE_MEM_RELEASE && size != 0)) {
         g_eax = 0xC00000F0u;           /* STATUS_INVALID_PARAMETER_2..3 */
         if (refused++ < 8) {
-            fprintf(stderr, "  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
+            RECOMP_VLOG("  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
                     "size=%u type=0x%X refused (bad type/size)\n",
                     base, size, free_type);
             fflush(stderr);
@@ -1791,7 +1793,7 @@ static void bridge_free_guest_pages(uint32_t base_ptr, uint32_t size_ptr,
     if (page_base < XBOX_HEAP_BASE || page_base >= mapped) {
         g_eax = 0xC00000A0u;                /* STATUS_MEMORY_NOT_ALLOCATED */
         if (refused++ < 8) {
-            fprintf(stderr, "  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
+            RECOMP_VLOG("  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
                     "type=0x%X outside guest memory\n", base, free_type);
             fflush(stderr);
         }
@@ -1803,7 +1805,7 @@ static void bridge_free_guest_pages(uint32_t base_ptr, uint32_t size_ptr,
         if (base != page_base || bridge_heap_interior(page_base, left)) {
             g_eax = BRIDGE_FREE_VM_NOT_AT_BASE;
             if (refused++ < 8) {
-                fprintf(stderr, "  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
+                RECOMP_VLOG("  [KERNEL] NtFreeVirtualMemory: base=0x%08X "
                         "release inside a block refused\n", base);
                 fflush(stderr);
             }
@@ -1837,7 +1839,7 @@ static void bridge_free_guest_pages(uint32_t base_ptr, uint32_t size_ptr,
      * a running summary, not a line per call. */
     if (KERNEL_LOG_ON() || decommits + releases <= 4
             || ((decommits + releases) & 0x3FFFu) == 0) {
-        fprintf(stderr, "  [KERNEL] NtFreeVirtualMemory: base=0x%08X size=%u "
+        RECOMP_VLOG("  [KERNEL] NtFreeVirtualMemory: base=0x%08X size=%u "
                 "type=0x%X (decommits=%lu/%llu KB releases=%lu)\n",
                 page_base, size, free_type, decommits,
                 (unsigned long long)(decommit_bytes / 1024), releases);
@@ -2750,7 +2752,7 @@ static void bridge_NtWaitForSingleObjectEx(void)
     uint32_t timeout_ptr = STACK_ARG(3);
 
     static int logged = 0;
-    if (logged++ < 20) {
+    if (!recomp_log_quiet() && logged++ < 20) {
         fprintf(stderr, "  [KERNEL] NtWaitForSingleObjectEx: token=0x%08X "
                 "handle=%p timeout=%s\n",
                 STACK_ARG(0), handle, timeout_ptr ? "finite" : "INFINITE");
@@ -2820,7 +2822,7 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
 
     {
         static int logged;
-        if (logged++ < 20) {
+        if (!recomp_log_quiet() && logged++ < 20) {
             fprintf(stderr, "  [KERNEL] NtWaitForMultipleObjectsEx: count=%u type=%u timeout=%s\n",
                     count, wait_type, timeout_ptr ? "finite" : "INFINITE");
             for (i = 0; i < count; i++)
@@ -3072,7 +3074,7 @@ static void bridge_PsTerminateSystemThread(void)
 {
     uint32_t exit_status = STACK_ARG(0);
 
-    fprintf(stderr, "  [KERNEL] PsTerminateSystemThread: status=0x%08X%s\n",
+    RECOMP_VLOG("  [KERNEL] PsTerminateSystemThread: status=0x%08X%s\n",
             exit_status, g_is_spawned_thread ? " (worker)" : " (main)");
     fflush(stderr);
 
@@ -3825,7 +3827,7 @@ static void kernel_vblank_deliver(void)
     if (claimed == 0)
         InterlockedIncrement(&g_vbl_declined);
     if (n++ < 3) {
-        fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
+        RECOMP_VLOG("  [NV2A] vblank -> ISR %s\n",
                 claimed < 0 ? "not callable" :
                 claimed ? "claimed it" : "declined it");
         fflush(stderr);
@@ -4070,7 +4072,7 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
                         nv2a_rd(NV2A_PFIFO_CACHE1_STATUS),
                         nv2a_rd(NV2A_PFIFO_CACHE1_DMA_PUSH));
         } else if (shown++ < 4) {
-            fprintf(stderr, "  [NV2A] software method 0x%X data 0x%08X -> handled in %lld ms\n",
+            RECOMP_VLOG("  [NV2A] software method 0x%X data 0x%08X -> handled in %lld ms\n",
                     method, data, kernel_clock_ms() - start);
         }
         xbox_Nv2aPgraphGuard(0);
@@ -4199,7 +4201,7 @@ static void kernel_vblank_tick(void)
         static unsigned n;
         int claimed = kernel_call_isr(NV2A_VECTOR);
         if (n++ < 3)
-            fprintf(stderr, "  [NV2A] vblank -> ISR %s\n",
+            RECOMP_VLOG("  [NV2A] vblank -> ISR %s\n",
                     claimed < 0 ? "not callable" :
                     claimed ? "claimed it" : "declined it");
         fflush(stderr);
@@ -4407,7 +4409,7 @@ static void bridge_KeConnectInterrupt(void)
         uint32_t vector = xbox_rd32(interrupt_va + 8);
         if (vector < XBOX_MAX_VECTORS) {
             g_connected_isr[vector] = interrupt_va;
-            fprintf(stderr, "  [KERNEL] KeConnectInterrupt: vector %u -> "
+            RECOMP_VLOG("  [KERNEL] KeConnectInterrupt: vector %u -> "
                             "routine 0x%08X context 0x%08X\n",
                     vector, xbox_rd32(interrupt_va + 0),
                     xbox_rd32(interrupt_va + 4));
@@ -5193,7 +5195,7 @@ static NTSTATUS bridge_create_file_impl(
              * are counted rather than printed: a looping stream re-opens a
              * missing file every loop (97 lines in 100 s on one title). The
              * report decides; with it off, every attempt prints as before. */
-            if (!xbox_missing_is_reported(gpath))
+            if (!xbox_missing_is_reported(gpath) && !recomp_log_quiet())
                 fprintf(stderr, "  [FILE] %s (disp %u) -> 0x%08X FAILED (win32 err=%u%s)\n",
                         gpath, (unsigned)disposition, status, _e,
                         _e == 32u ? " ERROR_SHARING_VIOLATION"
@@ -5202,7 +5204,7 @@ static NTSTATUS bridge_create_file_impl(
             if (name.Buffer)
                 xbox_missing_note(gpath, status, (uint32_t)access,
                                   (uint32_t)disposition, (uint32_t)options, 0);
-        } else if (ntcreate || xbox_missing_verbose())
+        } else if ((ntcreate || xbox_missing_verbose()) && !recomp_log_quiet())
             fprintf(stderr, "  [FILE] %s (disp %u opts 0x%X access 0x%X share %u from 0x%08X) -> 0x%08X\n",
                     gpath, (unsigned)disposition, (unsigned)options, (unsigned)access, (unsigned)share,
                     g_xbox_kernel_caller, status);
@@ -6173,7 +6175,7 @@ static void bridge_NtDeviceIoControlFile(void)
             uint32_t data_len = xbox_rd32(in_va + 12);
             uint32_t i;
 
-            fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
+            RECOMP_VLOG("  [FILE] DVD SCSI command 0x%02X, %u bytes "
                             "-> zeroed\n", xbox_rd8(in_va + 28), data_len);
             if (data_va)
                 for (i = 0; i < data_len; i++)
@@ -12177,7 +12179,8 @@ static void kernel_thunk_dispatch_body(void)
         fflush(stderr);
     }
 
-    if ((g_kernel_call_count & 4095) == 0 && g_kernel_call_count > 200) {
+    if ((g_kernel_call_count & 4095) == 0 && g_kernel_call_count > 200
+        && !recomp_log_quiet()) {
         static DWORD last_summary_tick = 0;
         DWORD now = GetTickCount();
         if (last_summary_tick == 0) last_summary_tick = now;

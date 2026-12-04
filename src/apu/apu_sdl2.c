@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include "../platform/recomp_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,7 +206,7 @@ int xa2_queued_samples(void)
             int64_t now = now_ms();
             g_dry = 1;
             g_underruns++;
-            if (now - g_underrun_logged_ms >= 1000) {
+            if (now - g_underrun_logged_ms >= 1000 && !recomp_log_quiet()) {
                 g_underrun_logged_ms = now;
                 fprintf(stderr, "[SDL2] underrun x%u\n", g_underruns);
             }
