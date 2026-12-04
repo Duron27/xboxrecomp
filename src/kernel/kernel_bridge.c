@@ -2617,6 +2617,7 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
 
 /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
 static volatile LONG g_gr_trap_state;   /* see xbox_Nv2aGrTrap */
+static volatile uint64_t g_gr_isr_ns, g_gr_masked_ns;  /* when the timer thread called the ISR / first found it masked */
 static int gr_trace_on(void);
 
 static void bridge_KeSetEvent(void)
@@ -4030,6 +4031,12 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
     start = kernel_clock_ms();
     start_us = (long long)(xbox_HostNowNs() / 1000);
     answered_seen = 0;
+    g_gr_isr_ns = 0;
+    g_gr_masked_ns = 0;
+    {
+        extern volatile int g_nv2a_gpu_state;
+        g_nv2a_gpu_state = 6;       /* waiting for the title's ISR (restored below) */
+    }
     while (!(answered_seen = nv2a_rd(NV2A_PGRAPH_FIFO) != 0)) {
         long long el = kernel_clock_ms() - start;
         if (el > GR_TRAP_TIMEOUT_MS)
@@ -4042,8 +4049,8 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
     {
         /* How much of the GPU's time goes to software methods: each waits
          * for the title's ISR and DPC. */
-        static long long t0, waited, maxw;
-        static unsigned n;
+        static long long t0, waited, maxw, to_isr, masked;
+        static unsigned n, n_masked, n_noisr;
         long long now, el;
         now = (long long)(xbox_HostNowNs() / 1000);      /* us */
         el = now - start_us;
@@ -4051,12 +4058,27 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
         n++;
         waited += el;
         if (el > maxw) maxw = el;
+        /* Where the wait went: until the timer thread called the ISR
+         * (masked meanwhile: an earlier DPC still running), then the
+         * ISR and DPC until the title wrote the FIFO back. */
+        if (g_gr_isr_ns)
+            to_isr += (long long)(g_gr_isr_ns / 1000) - start_us;
+        else
+            n_noisr++;
+        if (g_gr_masked_ns) {
+            n_masked++;
+            masked += (long long)((g_gr_isr_ns ? g_gr_isr_ns : (uint64_t)now * 1000) / 1000) - (long long)(g_gr_masked_ns / 1000);
+        }
         if (now - t0 >= 10000000LL) {
-            fprintf(stderr, "  [NV2A] software methods: %u in %lld ms, %lld ms waiting (max %lld us)\n",
-                    n, (now - t0) / 1000, waited / 1000, maxw);
-            t0 = now; n = 0; waited = 0; maxw = 0;
+            fprintf(stderr, "  [NV2A] software methods: %u in %lld ms, %lld ms waiting (max %lld us);"
+                    " %lld ms before the ISR (%u found masked, %lld ms masked), %lld ms ISR to answer,"
+                    " %u answered without our ISR call\n",
+                    n, (now - t0) / 1000, waited / 1000, maxw, to_isr / 1000, n_masked, masked / 1000,
+                    (waited - to_isr) / 1000, n_noisr);
+            t0 = now; n = 0; waited = 0; maxw = 0; to_isr = 0; masked = 0; n_masked = 0; n_noisr = 0;
         }
     }
+    { extern volatile int g_nv2a_gpu_state; g_nv2a_gpu_state = 1; }
     pmc_at = nv2a_rd(NV2A_PMC_INTR_0);
     en_at = nv2a_rd(NV2A_PMC_INTR_EN_0);
     gi_at = nv2a_rd(NV2A_PGRAPH_INTR);
@@ -4101,6 +4123,8 @@ static void kernel_gr_trap_tick(void)
     if (g_gr_trap_state != 1)
         return;
     if (!xbox_atomic_cas32(xbox_Nv2aRegPtr(NV2A_PMC_INTR_EN_0), 0, 0)) {
+        if (!g_gr_masked_ns)
+            g_gr_masked_ns = xbox_HostNowNs();
         if (trace) {
             static long long last;
             long long now = kernel_clock_ms();
@@ -4113,6 +4137,7 @@ static void kernel_gr_trap_tick(void)
         return;                         /* masked: the pending DPC takes it */
     }
     InterlockedExchange(&g_gr_trap_state, 2);
+    g_gr_isr_ns = xbox_HostNowNs();
     {
         int gated = xbox_DispatchGateTryEnter();
         int r = kernel_call_isr(NV2A_VECTOR);
@@ -6348,6 +6373,17 @@ static void bridge_ObReferenceObjectByHandle(void)
         thobj_ref(thread);
         if (object_ptr) xbox_wr32(object_ptr, thread);
         g_eax = 0;
+        return;
+    }
+    /* A handle asked for as a thread that names no thread is not one: the
+     * kernel says STATUS_INVALID_HANDLE and stores no object. XAPI's
+     * GetExitCodeThread tests the status and then reads the thread object,
+     * so a success with a null object faulted it -- Morrowind asks for its
+     * finished loader thread's exit code with the handle it set to -1. */
+    if (obj_type == XBOX_KERNEL_DATA_BASE + KDATA_THREAD_OBJ_TYPE
+        || handle == 0 || handle == 0xFFFFFFFFu) {
+        if (object_ptr) xbox_wr32(object_ptr, 0);
+        g_eax = 0xC0000008u;                /* STATUS_INVALID_HANDLE */
         return;
     }
     /* An event handle asked for as an event (ExEventObjectType): a driver

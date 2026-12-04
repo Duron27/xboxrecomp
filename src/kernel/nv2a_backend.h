@@ -239,7 +239,8 @@ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
 extern int g_nv2a_flip_present;
 /* What the GPU thread is doing right now, for samplers on other threads:
  * 0 idle, 1 walking the pushbuffer, 2 a flip held for vblank, 3 the sync
- * after a walk, 5 the sync at a semaphore release, 10 + k a Vulkan
+ * after a walk, 5 the sync at a semaphore release, 6 a software method
+ * waiting for the title's ISR, 10 + k a Vulkan
  * back-end timer region k (nv2a_vk.c VT_*). Diagnostic only. */
 extern volatile int g_nv2a_gpu_state;
 

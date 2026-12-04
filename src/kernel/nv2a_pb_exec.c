@@ -871,6 +871,10 @@ static int executor_alloc(void);
 void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
                                              void (*present_sync)(void))
 {
+    extern const Nv2aBackend *nv2a_backend_pipe_wrap(const Nv2aBackend *, void (**)(void));
+    /* RECOMP_GPU_PIPELINE: the back end on a thread of its own
+     * (nv2a_backend_pipe.c). */
+    backend = nv2a_backend_pipe_wrap(backend, &present_sync);
     s_backend = backend;
     s_backend_present_sync = backend ? present_sync : NULL;
     if (backend && backend->draw)
@@ -5785,6 +5789,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 int st = g_nv2a_gpu_state;
                 g_nv2a_gpu_state = 5;
                 nv2a_pb_exec_backend_sync();
+                /* With the back end on its own thread, what is queued
+                 * ahead of the release is drawn first: the title takes the
+                 * release as the GPU being done with that memory. */
+                {
+                    extern void nv2a_backend_pipe_drain(void);
+                    nv2a_backend_pipe_drain();
+                }
                 g_nv2a_gpu_state = st;
             }
             xbox_wr32(va, param);
