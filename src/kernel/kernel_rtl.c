@@ -352,6 +352,19 @@ static BOOL CALLBACK xbox_cs_single_init(PINIT_ONCE o, PVOID p, PVOID *c)
     return TRUE;
 }
 
+static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest);
+
+/* 1 when critical sections run on the guest's own bytes
+ * (RECOMP_CS_MODE=guest): the native loader then answers the uncontended
+ * Enter and Leave in guest code, with the same protocol as the C below. */
+int xbox_cs_guest_mode(void);
+int xbox_cs_guest_mode(void)
+{
+    if (g_cs_single_mode < 0)
+        (void)xbox_cs_shadow(NULL);
+    return g_cs_single_mode == 2;
+}
+
 static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
 {
     if (g_cs_single_mode < 0) {

@@ -444,6 +444,14 @@ static void kernel_data_init(void)
 /* Ordinal for each slot (read from Xbox memory during init) */
 static ULONG g_slot_ordinals[XBOX_KERNEL_THUNK_TABLE_SIZE];
 
+/* The kernel ordinal the title imported at a thunk slot (0 when none);
+ * the native loader's sampling profiler names its kernel calls with it. */
+unsigned xbox_kernel_slot_ordinal(int slot);
+unsigned xbox_kernel_slot_ordinal(int slot)
+{
+    return slot >= 0 && slot < XBOX_KERNEL_THUNK_TABLE_SIZE ? g_slot_ordinals[slot] : 0;
+}
+
 /* Log counter - limit output to avoid flooding */
 /* Calls per ordinal, for the ranking in the periodic summary. 378 counters
  * is smaller than one of the strings this file prints. */
