@@ -29,15 +29,51 @@
  * seen a poll late is indistinguishable from one made a poll later. */
 static volatile unsigned char s_key_down[256];
 
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+/* Desktop: a tap reads as held for at least KEY_TAP_MS. The pad is polled,
+ * and a title polling slower than a quick key tap (Conker: Live & Reloaded
+ * at its frame rate) saw the key up at every poll and never the press; a
+ * controller button is never let go that fast. RECOMP_KEY_TAP_MS changes
+ * it, 0 off. */
+#define XBOX_KEY_TAP_HOLD 1
+static volatile uint64_t s_key_hold_until[256];   /* ms, monotonic */
+
+static uint64_t key_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static unsigned key_tap_ms(void)
+{
+    static int ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("RECOMP_KEY_TAP_MS");
+        ms = e && *e ? atoi(e) : 120;
+        if (ms < 0) ms = 0;
+    }
+    return (unsigned)ms;
+}
+#endif
+
 void xbox_InputKeySet(int vk, int down)
 {
-    if ((unsigned)vk < 256)
+    if ((unsigned)vk < 256) {
+#if defined(XBOX_KEY_TAP_HOLD)
+        if (down && !s_key_down[vk])
+            s_key_hold_until[vk] = key_now_ms() + key_tap_ms();
+#endif
         s_key_down[vk] = down ? 1 : 0;
+    }
 }
 
 void xbox_InputKeysClear(void)
 {
     memset((void *)s_key_down, 0, sizeof s_key_down);
+#if defined(XBOX_KEY_TAP_HOLD)
+    memset((void *)s_key_hold_until, 0, sizeof s_key_hold_until);
+#endif
 }
 
 /* Mouse look: motion the window saw since the game last polled, in mouse
@@ -237,6 +273,14 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
     /* One snapshot of the table, so a poll sees one set of keys. */
     for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
         down[vk] = s_key_down[vk];
+#if defined(XBOX_KEY_TAP_HOLD)
+    {
+        uint64_t now = key_now_ms();
+        for (int vk = 0; vk < INPUT_KEY_COUNT && vk < 256; vk++)
+            if (!down[vk] && now < s_key_hold_until[vk])
+                down[vk] = 1;
+    }
+#endif
     xbox_InputKeyboardBindings(&b);
 
     memset(out, 0, sizeof *out);
