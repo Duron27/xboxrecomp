@@ -4854,8 +4854,26 @@ int xbox_ContiguousFree(uint32_t va)
         return 0;
     /* Ours, but kept: without RECOMP_HEAP_RECLAIM contiguous memory is never
      * reused, and 1 stops the caller handing it to the general heap. */
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+    {   /* Desktop: contiguous frees are honoured by default, as on the
+         * console (RECOMP_CONTIG_RECLAIM=0 keeps them, the old behaviour).
+         * They are every texture and vertex buffer a D3D title creates; one
+         * that frees a scene's and loads the next (Baldur's Gate: Dark
+         * Alliance, entering the tavern) ran the 64 MB out, its next
+         * CreateVertexBuffer failed and it read through the NULL buffer.
+         * The general heap keeps RECOMP_HEAP_RECLAIM. */
+        static int contig_reclaim = -1;
+        if (contig_reclaim < 0) {
+            const char *e = getenv("RECOMP_CONTIG_RECLAIM");
+            contig_reclaim = xbox_HeapReclaimEnabled() || !(e && e[0] == '0');
+        }
+        if (!contig_reclaim)
+            return 1;
+    }
+#else
     if (!xbox_HeapReclaimEnabled())
         return 1;
+#endif
     first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
 
     contig_lock();
