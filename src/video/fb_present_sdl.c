@@ -187,6 +187,212 @@ static void publish_wh(uint32_t bpp, uint32_t w, uint32_t h)
 
 #define publish(bpp) publish_wh((bpp), FB_W, FB_H)
 
+#if !defined(__XSDK__) && !defined(__ORBIS__)
+#define XBOX_PVIDEO_HOST 1
+#include "pvideo_scanout.h"
+
+/* ── PVIDEO, the video overlay (desktop) ──
+ * Movies (XMV, Bink) are shown through the NV2A's overlay: a YUY2 frame in
+ * guest memory, scaled over the framebuffer at scanout. The title fills a
+ * bank, sets its bit in BUFFER and waits for the hardware to take it, which
+ * it does at vblank. The register aperture is plain memory here (see
+ * xbox_memory_layout.c), so the vblank takes the bank itself: it copies the
+ * pixels, clears the bit, and the window draws the copy over every frame
+ * until the next one or STOP. STOP is a command, as nv2a_core.c's
+ * pvideo_write treats it on Windows: it drops the pending banks and the
+ * overlay, and reads back as 0. */
+#define PV_APERTURE 0xFD008000u
+static pthread_mutex_t s_pv_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t  *s_pv_src;                 /* the shown bank's YUY2 */
+static size_t    s_pv_cap, s_pv_bytes;
+static uint32_t  s_pv_regs[0x1000 / 4];    /* PVIDEO as it was when taken */
+static unsigned  s_pv_bank;
+static int       s_pv_on;
+static uint64_t  s_pv_seq;                 /* bumped per new frame or stop */
+
+static void pv_wake(void)
+{
+    if (!__atomic_exchange_n(&s_wake_pending, 1, __ATOMIC_ACQ_REL)) {
+        SDL_Event ev;
+        memset(&ev, 0, sizeof ev);
+        ev.type = s_frame_event;
+        if (SDL_PushEvent(&ev) <= 0)
+            __atomic_store_n(&s_wake_pending, 0, __ATOMIC_RELEASE);
+    }
+}
+
+/* Called by the kernel's vblank (kernel_bridge.c). */
+void xbox_PvideoVblank(void)
+{
+    volatile uint32_t *r;
+    uint32_t buffer;
+    unsigned bank, i;
+
+    if (!__atomic_load_n(&s_running, __ATOMIC_ACQUIRE) || !s_frame_event)
+        return;
+    r = (volatile uint32_t *)XBOX_VA8(PV_APERTURE);
+    if (__atomic_load_n(&r[NV_PVIDEO_STOP / 4], __ATOMIC_ACQUIRE) & 1u) {
+        __atomic_store_n(&r[NV_PVIDEO_STOP / 4], 0u, __ATOMIC_RELEASE);
+        __atomic_and_fetch(&r[NV_PVIDEO_BUFFER / 4],
+                           ~(uint32_t)(NV_PVIDEO_BUFFER_0_USE | NV_PVIDEO_BUFFER_1_USE),
+                           __ATOMIC_ACQ_REL);
+        pthread_mutex_lock(&s_pv_lock);
+        if (s_pv_on) {
+            s_pv_on = 0;
+            s_pv_seq++;
+        }
+        pthread_mutex_unlock(&s_pv_lock);
+        pv_wake();
+        return;
+    }
+    /* The XDK also hides the overlay by setting the shown bank's SIZE_IN to
+     * all ones (as fb_present.c's fb_overlay checks on Windows). */
+    pthread_mutex_lock(&s_pv_lock);
+    if (s_pv_on && r[(NV_PVIDEO_SIZE_IN + s_pv_bank * 4) / 4] == UINT32_MAX) {
+        s_pv_on = 0;
+        s_pv_seq++;
+        pthread_mutex_unlock(&s_pv_lock);
+        pv_wake();
+    } else {
+        pthread_mutex_unlock(&s_pv_lock);
+    }
+    buffer = __atomic_load_n(&r[NV_PVIDEO_BUFFER / 4], __ATOMIC_ACQUIRE);
+    for (bank = 0; bank < 2; bank++) {
+        uint32_t bit = 1u << (bank * 4u);
+        uint64_t physical, bytes;
+        unsigned pitch, height;
+
+        if (!(buffer & bit))
+            continue;
+        physical = (uint64_t)r[(NV_PVIDEO_BASE + bank * 4) / 4] +
+                   r[(NV_PVIDEO_OFFSET + bank * 4) / 4];
+        pitch = r[(NV_PVIDEO_FORMAT + bank * 4) / 4] & NV_PVIDEO_FORMAT_PITCH;
+        height = (r[(NV_PVIDEO_SIZE_IN + bank * 4) / 4] >> 16) & 0x7ffu;
+        bytes = (uint64_t)pitch * height;
+        if (bytes && physical + bytes <= 0x04000000u) {
+            pthread_mutex_lock(&s_pv_lock);
+            if (s_pv_cap < bytes) {
+                uint8_t *n = (uint8_t *)realloc(s_pv_src, (size_t)bytes);
+                if (n) {
+                    s_pv_src = n;
+                    s_pv_cap = (size_t)bytes;
+                }
+            }
+            if (s_pv_cap >= bytes) {
+                memcpy(s_pv_src, XBOX_VA8(0x80000000u + (uint32_t)physical), (size_t)bytes);
+                for (i = 0; i < 0x1000 / 4; i++)
+                    s_pv_regs[i] = r[i];
+                s_pv_regs[NV_PVIDEO_BUFFER / 4] = bit;
+                s_pv_regs[NV_PVIDEO_STOP / 4] = 0;
+                s_pv_bytes = (size_t)bytes;
+                s_pv_bank = bank;
+                s_pv_on = 1;
+                s_pv_seq++;
+            }
+            pthread_mutex_unlock(&s_pv_lock);
+        }
+        /* Taken (or unshowable): hand the bank back either way, or the
+         * title waits on it forever. */
+        __atomic_and_fetch(&r[NV_PVIDEO_BUFFER / 4], ~bit, __ATOMIC_ACQ_REL);
+        pv_wake();
+    }
+}
+
+static uint64_t pv_seq(void)
+{
+    return __atomic_load_n(&s_pv_seq, __ATOMIC_ACQUIRE);
+}
+
+/* The frame px (w x h, bpp 2 or 4, pitch bytes a row; NULL for black) with
+ * the overlay drawn over it, as 32-bit pixels. Returns NULL when no overlay
+ * is up, and the caller shows px as it is. Main loop thread only. */
+static const uint32_t *pv_compose(const uint8_t *px, uint32_t bpp, size_t pitch,
+                                  uint32_t w, uint32_t h)
+{
+    static uint32_t *ovl, *out;              /* FB_W x FB_H RGB, w x h result */
+    static size_t out_cap;
+    static uint64_t ovl_seq;
+    static int ovl_ok, keyed;
+    static uint32_t key;
+    uint32_t x, y, kx, ky;
+
+    pthread_mutex_lock(&s_pv_lock);
+    if (!s_pv_on) {
+        pthread_mutex_unlock(&s_pv_lock);
+        return NULL;
+    }
+    if (ovl_seq != s_pv_seq) {
+        uint32_t regs[0x1000 / 4];
+        ovl_seq = s_pv_seq;
+        if (!ovl)
+            ovl = (uint32_t *)malloc((size_t)768u * FB_H * 4);
+        memcpy(regs, s_pv_regs, sizeof regs);
+        keyed = (regs[(NV_PVIDEO_FORMAT + s_pv_bank * 4) / 4] & NV_PVIDEO_FORMAT_DISPLAY) != 0;
+        key = regs[NV_PVIDEO_COLOR_KEY / 4] & 0xffffffu;
+        /* Decoded once per frame onto transparent black; the colour key is
+         * applied against the real frame below. */
+        regs[(NV_PVIDEO_FORMAT + s_pv_bank * 4) / 4] &= ~(uint32_t)NV_PVIDEO_FORMAT_DISPLAY;
+        ovl_ok = 0;
+        if (ovl) {
+            memset(ovl, 0, (size_t)FB_W * FB_H * 4);
+            ovl_ok = pvideo_scanout(regs, s_pv_src, s_pv_bytes, ovl, FB_W, FB_H, s_pv_bank);
+            if (!ovl_ok) {
+                static int said;
+                if (!said++)
+                    fprintf(stderr, "  [PVIDEO] overlay format 0x%08X not shown (YUY2 only)\n",
+                            regs[(NV_PVIDEO_FORMAT + s_pv_bank * 4) / 4]);
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_pv_lock);
+    if (!ovl_ok)
+        return NULL;
+
+    if (!w || !h) {
+        w = FB_W;
+        h = FB_H;
+        px = NULL;
+    }
+    if (out_cap < (size_t)w * h) {
+        uint32_t *n = (uint32_t *)realloc(out, (size_t)w * h * 4);
+        if (!n)
+            return NULL;
+        out = n;
+        out_cap = (size_t)w * h;
+    }
+    kx = w / FB_W ? w / FB_W : 1;
+    ky = h / FB_H ? h / FB_H : 1;
+    for (y = 0; y < h; y++) {
+        uint32_t *d = out + (size_t)y * w;
+        const uint32_t *o = ovl + (size_t)(y / ky < FB_H ? y / ky : FB_H - 1) * FB_W;
+        if (!px) {
+            memset(d, 0, (size_t)w * 4);
+        } else if (bpp == 4) {
+            memcpy(d, px + (size_t)y * pitch, (size_t)w * 4);
+        } else {
+            const uint16_t *s16 = (const uint16_t *)(px + (size_t)y * pitch);
+            for (x = 0; x < w; x++) {
+                uint16_t c = s16[x];
+                uint32_t rr = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+                d[x] = ((rr << 3 | rr >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+            }
+        }
+        for (x = 0; x < w; x++) {
+            uint32_t ox = x / kx, v;
+            if (ox >= FB_W)
+                break;
+            v = o[ox];
+            if (!(v >> 24))
+                continue;                       /* outside the overlay */
+            if (keyed && (d[x] & 0xffffffu) != key)
+                continue;
+            d[x] = v;
+        }
+    }
+    return out;
+}
+#endif /* desktop PVIDEO */
+
 static void present_copy(uint32_t fb_va, uint32_t pitch)
 {
     struct fb_slot *s = &s_slot[s_back];
@@ -487,6 +693,9 @@ static int host_shm_main(const char *path, int (*guest_main)(void))
     XbHostShm *shm;
     uint8_t keys[512];
     uint64_t shown_seq = 0;
+#if defined(XBOX_PVIDEO_HOST)
+    uint64_t shown_pv = 0;
+#endif
     pid_t parent = getppid();
     int fd, fx = env_on("RECOMP_FXAA"), guest_done = 0;
 
@@ -567,8 +776,17 @@ static int host_shm_main(const char *path, int (*guest_main)(void))
             s_ready = t;
         }
         pthread_mutex_unlock(&s_lock);
+#if defined(XBOX_PVIDEO_HOST)
+        {
+            uint64_t pvs = pv_seq();
+            if (seq == shown_seq && pvs == shown_pv)
+                continue;
+            shown_pv = pvs;
+        }
+#else
         if (seq == shown_seq)
             continue;
+#endif
         shown_seq = seq;
 
         {
@@ -576,14 +794,35 @@ static int host_shm_main(const char *path, int (*guest_main)(void))
             uint32_t w = f->w ? f->w : FB_W, h = f->h ? f->h : FB_H, y, x, slot;
             uint32_t latest = shm->latest, reading = shm->reading;
             uint8_t *dst;
+#if defined(XBOX_PVIDEO_HOST)
+            const uint32_t *ovl = NULL;
+            /* The movie overlay over the frame (over black before the
+             * first flip). */
+            if (f->px && (f->bpp == 2 || f->bpp == 4))
+                ovl = pv_compose(f->px, f->bpp, (size_t)w * f->bpp, w, h);
+            else if ((ovl = pv_compose(NULL, 0, 0, 0, 0)) != NULL) {
+                w = FB_W;
+                h = FB_H;
+            }
+            if ((!ovl && !f->px) || w > XBHOST_MAX_W || h > XBHOST_MAX_H)
+                continue;
+#else
             if (!f->px || w > XBHOST_MAX_W || h > XBHOST_MAX_H)
                 continue;
+#endif
             for (slot = 0; slot < XBHOST_SLOTS; slot++)
                 if ((!shm->frame_seq || slot != latest) && slot != reading)
                     break;
             if (slot == XBHOST_SLOTS)
                 continue;
             dst = xbhost_slot(shm, slot);
+#if defined(XBOX_PVIDEO_HOST)
+            if (ovl && fx && w == FB_W) {
+                fxaa((const uint8_t *)ovl, (size_t)w * 4, (uint32_t *)dst, w, h);
+            } else if (ovl) {
+                memcpy(dst, ovl, (size_t)w * h * 4);
+            } else
+#endif
             if (f->bpp == 4 && fx && w == FB_W) {
                 fxaa(f->px, (size_t)w * 4, (uint32_t *)dst, w, h);
             } else if (f->bpp == 4) {
@@ -627,6 +866,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Texture *tex = NULL;
     uint32_t tex_bpp = 0, tex_w = 0, tex_h = 0, fw = FB_W, fh = FB_H;
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+#if defined(XBOX_PVIDEO_HOST)
+    uint64_t shown_pv = 0;
+#endif
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
 
@@ -778,6 +1020,34 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             if (bpp == 2 || bpp == 4)
                 px = (const uint8_t *)(uintptr_t)XBOX_VA8(s_fb_va);
         }
+#if defined(XBOX_PVIDEO_HOST)
+        {
+            /* A new movie frame (or the overlay going away) redraws the
+             * last frame with it, flip or not. */
+            uint64_t pvs = pv_seq();
+            int changed = pvs != shown_pv;
+            shown_pv = pvs;
+            if (changed && !px && shown_seq && s_slot[s_front].px) {
+                px = s_slot[s_front].px;
+                bpp = s_slot[s_front].bpp;
+                fw = s_slot[s_front].w ? s_slot[s_front].w : FB_W;
+                fh = s_slot[s_front].h ? s_slot[s_front].h : FB_H;
+                pitch = fw * bpp;
+            }
+            if (px || changed) {
+                const uint32_t *c = pv_compose(px, bpp, pitch, px ? fw : 0, px ? fh : 0);
+                if (c) {
+                    if (!px) {
+                        fw = FB_W;
+                        fh = FB_H;
+                    }
+                    px = (const uint8_t *)c;
+                    bpp = 4;
+                    pitch = fw * 4;
+                }
+            }
+        }
+#endif
         if (px) {
             if (!tex || bpp != tex_bpp || fw != tex_w || fh != tex_h) {
                 if (tex)

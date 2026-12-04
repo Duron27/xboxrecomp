@@ -3762,6 +3762,16 @@ static int kernel_vblank_mode(void)
     return (int)mode;
 }
 
+#if !defined(_WIN32) && !defined(__XSDK__) && !defined(__ORBIS__)
+/* Desktop SDL presenter (fb_present_sdl.c): PVIDEO, the video overlay, takes
+ * a submitted bank at vblank as the hardware does. Weak: a build without the
+ * presenter links. */
+extern void xbox_PvideoVblank(void) __attribute__((weak));
+#define XBOX_PVIDEO_VBLANK() do { if (xbox_PvideoVblank) xbox_PvideoVblank(); } while (0)
+#else
+#define XBOX_PVIDEO_VBLANK() do { } while (0)
+#endif
+
 /* The one vblank count. The tick increments it directly, the 60 Hz
  * schedule through kernel_vblank_count; only one of the two ever runs. */
 static volatile LONG g_vblank_total;
@@ -3783,6 +3793,7 @@ static void kernel_vblank_count(long long now)
     LARGE_INTEGER q;
 
     InterlockedIncrement(&g_vblank_total);
+    XBOX_PVIDEO_VBLANK();
     if (!qf.QuadPart)
         QueryPerformanceFrequency(&qf);
     QueryPerformanceCounter(&q);
@@ -4224,6 +4235,7 @@ static void kernel_vblank_tick(void)
         last_ms = now;
     }
 
+    XBOX_PVIDEO_VBLANK();
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return;
 
