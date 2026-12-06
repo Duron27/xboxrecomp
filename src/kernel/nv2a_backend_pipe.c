@@ -71,11 +71,17 @@ static unsigned s_head, s_tail;          /* produce at head, consume at tail */
 static unsigned char *s_ring;
 static uint64_t s_wpos, s_rpos;          /* allocated up to / freed up to */
 static int s_busy;                       /* worker is running an item */
+static int s_worker_waiting;             /* worker sleeping on s_have */
+static int s_room_waiters;               /* producer/drain sleeping on s_room */
 static volatile int s_poll_wanted;
 static int s_started;
 
 volatile int g_nv2a_pipe_busy;           /* for samplers: worker in the back end */
 volatile unsigned g_nv2a_pipe_depth;
+
+static uint32_t s_pipe_prog_rev, s_pipe_const_rev, s_pipe_ninstr;
+static uint32_t s_be_prog[136][4];
+static float    s_be_const[192][4];
 
 static void run_item(PipeItem *it)
 {
@@ -84,6 +90,17 @@ static void run_item(PipeItem *it)
         s_real->clear(&it->surf, &it->rs, it->flags, it->argb, it->zstencil);
         break;
     case OP_DRAW:
+        if (it->batch.vsh && !it->batch.vsh->ffp_f) {
+            Nv2aVshBatch *cv = (Nv2aVshBatch *)(void *)it->batch.vsh;
+            if (cv->program)
+                memcpy(s_be_prog, cv->program, (size_t)(cv->ninstr > 136 ? 136 : cv->ninstr) * 16);
+            else
+                cv->program = (const uint32_t (*)[4])s_be_prog;
+            if (cv->constants)
+                memcpy(s_be_const, cv->constants, sizeof s_be_const);
+            else
+                cv->constants = (const float (*)[4])s_be_const;
+        }
         s_real->draw(&it->surf, &it->batch);
         break;
     case OP_REPORT_CLEAR:
@@ -124,59 +141,85 @@ static void *worker(void *arg)
 #if defined(__ORBIS__)
     xbox_HostThreadPlace(XBOX_THREAD_RENDER);   /* a core of its own */
 #endif
-    pthread_mutex_lock(&s_mu);
     for (;;) {
-        PipeItem *it;
-        while (s_head == s_tail) {
-            if (s_poll_wanted && s_real->report_poll) {
-                s_poll_wanted = 0;
-                pthread_mutex_unlock(&s_mu);
-                pthread_mutex_lock(&s_be);
-                s_real->report_poll();
-                pthread_mutex_unlock(&s_be);
-                pthread_mutex_lock(&s_mu);
-                continue;
+        unsigned t = s_tail;
+        unsigned h = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE);
+        if (h == t) {
+            pthread_mutex_lock(&s_mu);
+            __atomic_store_n(&s_worker_waiting, 1, __ATOMIC_SEQ_CST);
+            while (__atomic_load_n(&s_head, __ATOMIC_SEQ_CST) == s_tail) {
+                if (__atomic_load_n(&s_room_waiters, __ATOMIC_SEQ_CST))
+                    pthread_cond_broadcast(&s_room);
+                if (s_poll_wanted && s_real->report_poll) {
+                    s_poll_wanted = 0;
+                    __atomic_store_n(&s_worker_waiting, 0, __ATOMIC_SEQ_CST);
+                    pthread_mutex_unlock(&s_mu);
+                    pthread_mutex_lock(&s_be);
+                    s_real->report_poll();
+                    pthread_mutex_unlock(&s_be);
+                    pthread_mutex_lock(&s_mu);
+                    __atomic_store_n(&s_worker_waiting, 1, __ATOMIC_SEQ_CST);
+                    continue;
+                }
+                pthread_cond_wait(&s_have, &s_mu);
             }
-            pthread_cond_wait(&s_have, &s_mu);
+            __atomic_store_n(&s_worker_waiting, 0, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&s_mu);
+            continue;
         }
-        it = s_q[s_tail % PIPE_SLOTS];
-        s_busy = 1;
-        pthread_mutex_unlock(&s_mu);
 
         g_nv2a_pipe_busy = 1;
+        __atomic_store_n(&s_busy, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_lock(&s_be);
-        run_item(it);
+        while (t != h) {
+            PipeItem *it = s_q[t % PIPE_SLOTS];
+            run_item(it);
+            t++;
+            if (it->ring_end)
+                __atomic_store_n(&s_rpos, it->ring_end, __ATOMIC_RELEASE);
+            else
+                free(it);
+            __atomic_store_n(&s_tail, t, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&s_room_waiters, __ATOMIC_SEQ_CST)) {
+                pthread_mutex_lock(&s_mu);
+                pthread_cond_broadcast(&s_room);
+                pthread_mutex_unlock(&s_mu);
+            }
+            if (t == h)
+                h = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE);
+        }
         pthread_mutex_unlock(&s_be);
+        __atomic_store_n(&s_busy, 0, __ATOMIC_SEQ_CST);
         g_nv2a_pipe_busy = 0;
-
-        pthread_mutex_lock(&s_mu);
-        s_tail++;
-        if (it->ring_end)
-            s_rpos = it->ring_end;
-        else
-            free(it);
-        g_nv2a_pipe_depth = s_head - s_tail;
-        s_busy = 0;
-        pthread_cond_broadcast(&s_room);
+        if (__atomic_load_n(&s_room_waiters, __ATOMIC_SEQ_CST)) {
+            pthread_mutex_lock(&s_mu);
+            pthread_cond_broadcast(&s_room);
+            pthread_mutex_unlock(&s_mu);
+        }
     }
     return NULL;
 }
 
 static void push(PipeItem *it)
 {
-    pthread_mutex_lock(&s_mu);
-    if (s_head - s_tail >= PIPE_SLOTS) {
+    if (s_head - __atomic_load_n(&s_tail, __ATOMIC_ACQUIRE) >= PIPE_SLOTS) {
         int st = g_nv2a_gpu_state;
+        pthread_mutex_lock(&s_mu);
+        __atomic_add_fetch(&s_room_waiters, 1, __ATOMIC_SEQ_CST);
         PIPE_STATE_SET(4);                    /* pipe full */
-        while (s_head - s_tail >= PIPE_SLOTS)
+        while (s_head - __atomic_load_n(&s_tail, __ATOMIC_SEQ_CST) >= PIPE_SLOTS)
             pthread_cond_wait(&s_room, &s_mu);
         PIPE_STATE_SET(st);
+        __atomic_sub_fetch(&s_room_waiters, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&s_mu);
     }
     s_q[s_head % PIPE_SLOTS] = it;
-    s_head++;
-    g_nv2a_pipe_depth = s_head - s_tail;
-    pthread_cond_signal(&s_have);
-    pthread_mutex_unlock(&s_mu);
+    __atomic_store_n(&s_head, s_head + 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&s_worker_waiting, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&s_mu);
+        pthread_cond_signal(&s_have);
+        pthread_mutex_unlock(&s_mu);
+    }
 }
 
 void nv2a_backend_pipe_drain(void)
@@ -184,19 +227,24 @@ void nv2a_backend_pipe_drain(void)
     if (!s_started)
         return;
     pthread_mutex_lock(&s_mu);
-    if (s_head != s_tail || s_busy) {
+    __atomic_add_fetch(&s_room_waiters, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_head, __ATOMIC_SEQ_CST) != __atomic_load_n(&s_tail, __ATOMIC_SEQ_CST)
+        || __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST)) {
         int st = g_nv2a_gpu_state;
         PIPE_STATE_SET(7);                    /* pipe drain */
-        while (s_head != s_tail || s_busy)
+        while (__atomic_load_n(&s_head, __ATOMIC_SEQ_CST) != __atomic_load_n(&s_tail, __ATOMIC_SEQ_CST)
+               || __atomic_load_n(&s_busy, __ATOMIC_SEQ_CST))
             pthread_cond_wait(&s_room, &s_mu);
         PIPE_STATE_SET(st);
     }
+    __atomic_sub_fetch(&s_room_waiters, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&s_mu);
 }
 
 static PipeItem *item_new(int op, size_t extra)
 {
     uint64_t n = (sizeof(PipeItem) + extra + 63u) & ~(uint64_t)63u;
+    uint64_t off, skip;
     PipeItem *it;
     if (n > PIPE_RING_BYTES / 2) {
         it = (PipeItem *)malloc(sizeof *it + extra);
@@ -204,35 +252,32 @@ static PipeItem *item_new(int op, size_t extra)
             fprintf(stderr, "[GPU] pipeline: out of memory (%zu bytes)\n", sizeof *it + extra);
             abort();
         }
-        memset(it, 0, sizeof *it);
+        if (op != OP_DRAW)
+            memset(it, 0, sizeof *it);
         it->op = op;
+        it->ring_end = 0;
         return it;
     }
-    pthread_mutex_lock(&s_mu);
-    for (;;) {
-        uint64_t off = s_wpos % PIPE_RING_BYTES;
-        uint64_t skip = off + n > PIPE_RING_BYTES ? PIPE_RING_BYTES - off : 0;
-        if (s_wpos + skip + n - s_rpos <= PIPE_RING_BYTES) {
-            s_wpos += skip;
-            break;
-        }
-        {
-            int st = g_nv2a_gpu_state;
-            PIPE_STATE_SET(4);                /* pipe full (ring bytes) */
+    off = s_wpos % PIPE_RING_BYTES;
+    skip = off + n > PIPE_RING_BYTES ? PIPE_RING_BYTES - off : 0;
+    if (s_wpos + skip + n - __atomic_load_n(&s_rpos, __ATOMIC_ACQUIRE) > PIPE_RING_BYTES) {
+        int st = g_nv2a_gpu_state;
+        pthread_mutex_lock(&s_mu);
+        __atomic_add_fetch(&s_room_waiters, 1, __ATOMIC_SEQ_CST);
+        PIPE_STATE_SET(4);                /* pipe full (ring bytes) */
+        while (s_wpos + skip + n - __atomic_load_n(&s_rpos, __ATOMIC_SEQ_CST) > PIPE_RING_BYTES)
             pthread_cond_wait(&s_room, &s_mu);
-            PIPE_STATE_SET(st);
-        }
-    }
-    {
-        uint64_t end;
-        it = (PipeItem *)(s_ring + s_wpos % PIPE_RING_BYTES);
-        s_wpos += n;
-        end = s_wpos;
+        PIPE_STATE_SET(st);
+        __atomic_sub_fetch(&s_room_waiters, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&s_mu);
-        memset(it, 0, sizeof *it);
-        it->op = op;
-        it->ring_end = end;
     }
+    s_wpos += skip;
+    it = (PipeItem *)(s_ring + s_wpos % PIPE_RING_BYTES);
+    s_wpos += n;
+    if (op != OP_DRAW)
+        memset(it, 0, sizeof *it);
+    it->op = op;
+    it->ring_end = s_wpos;
     return it;
 }
 
@@ -284,14 +329,17 @@ static void p_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (b->combiner) need += al16(sizeof(Nv2aCombiner));
     for (i = 0; i < 4; i++)
         if (b->stage[i]) need += al16(sizeof(Nv2aTexture));
+    int copy_prog = 0, copy_const = 0;
     if (v) {
+        copy_prog = v->program && !(v->prog_rev && v->prog_rev == s_pipe_prog_rev && v->ninstr == s_pipe_ninstr);
+        copy_const = v->constants && !(v->const_rev && v->const_rev == s_pipe_const_rev);
         need += al16(sizeof *v);
         if (v->inputs) need += al16((size_t)v->ninputs * sizeof v->inputs[0]);
         if (v->indices) need += al16((size_t)v->nindices * sizeof v->indices[0]);
-        if (v->program) need += al16((size_t)v->ninstr * sizeof v->program[0]);
-        if (v->constants) need += al16(192 * sizeof v->constants[0]);
-        if (v->ffp_f) need += al16(192 * sizeof v->ffp_f[0]);
-        if (v->ffp_k) need += al16(136 * sizeof v->ffp_k[0]);
+        if (copy_prog) need += al16((size_t)v->ninstr * sizeof v->program[0]);
+        if (copy_const) need += al16(192 * sizeof v->constants[0]);
+        if (v->ffp_f) need += al16(92 * sizeof v->ffp_f[0]);
+        if (v->ffp_k) need += al16(8 * sizeof v->ffp_k[0]);
         if (v->gather) need += al16(v->gather_bytes);
     }
     it = item_new(OP_DRAW, need + 16);
@@ -310,10 +358,12 @@ static void p_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         Nv2aVshBatch *cv = (Nv2aVshBatch *)arena_copy(&a, v, sizeof *v);
         cv->inputs = (const float (*)[16][4])arena_copy(&a, v->inputs, (size_t)v->ninputs * sizeof v->inputs[0]);
         cv->indices = (const uint32_t *)arena_copy(&a, v->indices, (size_t)v->nindices * sizeof v->indices[0]);
-        cv->program = (const uint32_t (*)[4])arena_copy(&a, v->program, (size_t)v->ninstr * sizeof v->program[0]);
-        cv->constants = (const float (*)[4])arena_copy(&a, v->constants, 192 * sizeof v->constants[0]);
-        cv->ffp_f = (const float (*)[4])arena_copy(&a, v->ffp_f, 192 * sizeof v->ffp_f[0]);
-        cv->ffp_k = (const uint32_t (*)[4])arena_copy(&a, v->ffp_k, 136 * sizeof v->ffp_k[0]);
+        cv->program = copy_prog ? (const uint32_t (*)[4])arena_copy(&a, v->program, (size_t)v->ninstr * sizeof v->program[0]) : NULL;
+        cv->constants = copy_const ? (const float (*)[4])arena_copy(&a, v->constants, 192 * sizeof v->constants[0]) : NULL;
+        if (copy_prog) { s_pipe_prog_rev = v->prog_rev; s_pipe_ninstr = v->ninstr; }
+        if (copy_const) { s_pipe_const_rev = v->const_rev; }
+        cv->ffp_f = (const float (*)[4])arena_copy(&a, v->ffp_f, 92 * sizeof v->ffp_f[0]);
+        cv->ffp_k = (const uint32_t (*)[4])arena_copy(&a, v->ffp_k, 8 * sizeof v->ffp_k[0]);
         cv->gather = v->gather ? arena_copy(&a, v->gather, v->gather_bytes) : NULL;
         c->vsh = cv;
     }

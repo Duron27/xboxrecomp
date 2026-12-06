@@ -111,6 +111,10 @@ typedef struct {
      * holds. Write-backs box-filter down it, uploads widen up from it. */
     VkImage down;
     VkDeviceMemory down_mem;
+#if defined(__ORBIS__)
+    VkImageView down_view;
+    VkFramebuffer down_fb, up_fb;
+#endif
     /* This surface's scale: V.scale for one at least the display's size,
      * 1 for a title's small off-screen targets (64x64 ripple simulations,
      * 128x128 maps). Those are where the console's exact pixel rules
@@ -215,6 +219,7 @@ typedef struct {
     uint32_t cull, front_cw;          /* VkCullModeFlags; SET_FRONT_FACE is CW */
     uint32_t dbg;                     /* s_vk_dbg bits (a live test switch) */
     uint32_t vsh;                     /* runs the vertex program (Nv2aVshBatch) */
+    uint32_t vlayout;                 /* PS4 GPU fetch: s_vlayouts index + 1, 0 none */
 } PipeKey;
 
 typedef struct {
@@ -263,6 +268,8 @@ static struct {
     Nv2aVkVshUniforms vsh_last;
     VkDeviceSize vsh_last_off;
     uint32_t vsh_last_epoch;
+    uint32_t vsh_last_prog_rev, vsh_last_const_rev;
+    float vsh_last_p0[4], vsh_last_p1[4];
     int vsh_last_valid;
     size_t vsh_last_size;           /* bytes of vsh_last in use: program or FFP block */
     VkFormat zfmt;
@@ -276,9 +283,12 @@ static struct {
     uint64_t zclock;
     Fb fbs[MAX_FBS]; int nfbs;
     Tex texs[MAX_TEXS]; int ntexs;
+    int16_t tex_ht[4096];       /* open-addressed hash table: idx + 1, 0 empty */
     Samp samps[MAX_SAMPLERS]; int nsamps;
     Shader shaders[MAX_SHADERS]; int nshaders;
+    int16_t shader_ht[1024];    /* open-addressed hash table: idx + 1, 0 empty */
     Pipe pipes[MAX_PIPES]; int npipes;
+    int16_t pipe_ht[8192];      /* open-addressed hash table: idx + 1, 0 empty */
 
     VkImage white_img;
     VkDeviceMemory white_mem;
@@ -350,6 +360,175 @@ static int alloc_bind_image(VkImage img, VkDeviceMemory *mem)
     VK_OK(vkBindImageMemory(V.dev, img, *mem, 0));
     return 1;
 }
+
+#if defined(__ORBIS__)
+/* ---- GPU vertex fetch (PS4, RECOMP_VK_GPU_FETCH=1) ----------------------
+ * The vertex shaders read the title's vertex arrays where they are: guest
+ * RAM's contiguous window, imported as one buffer (the PS4 GPU uses the
+ * process's virtual addresses; guest RAM is mapped GPU-visible with
+ * RECOMP_PS4_GPU_RAM=1), each NV2A array a binding with its stride and a
+ * Vulkan vertex format. Inputs a batch does not fetch come from one
+ * per-instance block of 16 vec4s. Nothing is gathered on the CPU. */
+#define GF_WINDOW   0x80000000u
+#define GF_BYTES    0x04000000u                 /* 64 MB */
+typedef struct {
+    uint32_t fmt[16];                           /* VkFormat; 0: from the block */
+    uint32_t stride[16];
+    uint8_t  aoff[16];                          /* sub-4-byte offset (0..3) */
+} VLayout;
+static VLayout s_vlayouts[256];
+static uint32_t s_nvlayouts;
+static VkBuffer s_gram_buf;
+static VkDeviceMemory s_gram_mem;
+static int s_gfetch = -1;
+static uint32_t s_gf_hit, s_gf_miss[5], s_gf_mtype, s_gf_msize;
+
+static int gfetch_init(void)
+{
+    const char *e = getenv("RECOMP_VK_GPU_FETCH"), *r = getenv("RECOMP_PS4_GPU_RAM");
+    VkImportMemoryHostPointerInfoEXT imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT };
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryRequirements req;
+    int t;
+    s_gfetch = 0;
+    if (!(e && e[0] == '1') || !(r && r[0] == '1'))
+        return 0;
+    bi.size = GF_BYTES;
+    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(V.dev, &bi, NULL, &s_gram_buf) != VK_SUCCESS)
+        return 0;
+    vkGetBufferMemoryRequirements(V.dev, s_gram_buf, &req);
+    t = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    {
+        extern void *xbox_ps4_gpu_ram_alias(void);
+        void *ga = xbox_ps4_gpu_ram_alias();
+        imp.pHostPointer = ga ? ga : guest(GF_WINDOW);
+    }
+    ai.pNext = &imp;
+    ai.allocationSize = GF_BYTES;
+    ai.memoryTypeIndex = t < 0 ? 0 : (uint32_t)t;
+    if (vkAllocateMemory(V.dev, &ai, NULL, &s_gram_mem) != VK_SUCCESS
+        || vkBindBufferMemory(V.dev, s_gram_buf, s_gram_mem, 0) != VK_SUCCESS) {
+        fprintf(stderr, "[nv2a-vk] GPU vertex fetch: guest RAM import failed\n");
+        return 0;
+    }
+    s_gfetch = 1;
+    fprintf(stderr, "[nv2a-vk] GPU vertex fetch on: guest RAM %p (64 MB) as a vertex buffer\n",
+            (void *)imp.pHostPointer);
+    return 1;
+}
+
+static uint32_t gfetch_format(uint32_t type, uint32_t size)
+{
+    static const uint32_t f32[5] = { 0, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+                                     VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT };
+    static const uint32_t u8n[5] = { 0, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM,
+                                     VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
+    static const uint32_t s16n[5] = { 0, VK_FORMAT_R16_SNORM, VK_FORMAT_R16G16_SNORM,
+                                      VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16A16_SNORM };
+    static const uint32_t s16[5] = { 0, VK_FORMAT_R16_SSCALED, VK_FORMAT_R16G16_SSCALED,
+                                     VK_FORMAT_R16G16B16_SSCALED, VK_FORMAT_R16G16B16A16_SSCALED };
+    if (size < 1 || size > 4)
+        return 0;
+    switch (type) {
+    case 0: return size == 4 ? VK_FORMAT_B8G8R8A8_UNORM : 0;   /* D3DCOLOR */
+    case 2: return f32[size];
+    case 4: return u8n[size];
+    case 1: return s16n[size];
+    case 5: return s16[size];
+    case 6: return size == 1 ? VK_FORMAT_R32_SFLOAT : 0;      /* 11:11:10: unpacked in VS */
+    default: return 0;
+    }
+}
+
+/* This batch's vertex layout, binding offsets and constant block, or 0 when
+ * the CPU gather must take it (inline data, a format the fetch lacks, an
+ * array outside guest RAM's window, no room for another layout). */
+static int gfetch_build(const Nv2aGatherRec *g, uint32_t *vlayout, uint32_t *narrays,
+                        uint32_t *cmp_mask, VkDeviceSize offs[16], float konst[16][4])
+{
+    VLayout L;
+    uint32_t loc, i, na = 0, cm = 0;
+    if (s_gfetch < 0)
+        gfetch_init();
+    if (!s_gfetch)
+        return 0;
+    if (g->inline_active) {
+        s_gf_miss[0]++;
+        return 0;
+    }
+    memset(&L, 0, sizeof L);
+    for (loc = 0; loc < 16; loc++) {
+        int src = (int)loc, used = 1;
+        const Nv2aAttr *a;
+        konst[loc][0] = konst[loc][1] = konst[loc][2] = 0.0f;
+        konst[loc][3] = 1.0f;
+        if (g->ffp) {
+            if (loc == 3) src = g->color_slot;
+            else if (loc == 9) src = g->tc0_slot;
+            used = loc == 0 || loc == 3 || (loc >= 9 && loc <= 12)
+                || (loc == 1 && (g->ffp_need & 2)) || (loc == 2 && (g->ffp_need & 4))
+                || (loc == 4 && (g->ffp_need & 16)) || (loc == 5 && (g->ffp_need & 32));
+        }
+        if (src < 0 || src >= 16)
+            return 0;
+        a = &g->attr[src];
+        if (!used)
+            continue;
+        if (a->size && a->stride && a->offset) {
+            uint32_t f = gfetch_format(a->type, a->size), off;
+            if (!f) {
+                s_gf_miss[1]++;
+                s_gf_mtype = a->type;
+                s_gf_msize = a->size;
+                return 0;
+            }
+            if (a->offset < GF_BYTES)
+                off = a->offset;
+            else if (a->offset >= GF_WINDOW && a->offset < GF_WINDOW + GF_BYTES)
+                off = a->offset - GF_WINDOW;
+            else {
+                s_gf_miss[3]++;
+                return 0;
+            }
+            L.fmt[loc] = f;
+            L.stride[loc] = a->stride;
+            L.aoff[loc] = (uint8_t)(off & 3u);
+            if (a->type == 6)
+                cm |= 1u << loc;
+            offs[na++] = off & ~3u;
+        } else if (!a->size && (!g->ffp || loc == 2)) {
+            memcpy(konst[loc], g->imm[src], sizeof konst[loc]);   /* the current value */
+        }
+    }
+    {
+        static uint32_t s_last_vl;
+        if (s_last_vl < s_nvlayouts && !memcmp(&s_vlayouts[s_last_vl], &L, sizeof L)) {
+            i = s_last_vl;
+        } else {
+            for (i = 0; i < s_nvlayouts; i++)
+                if (!memcmp(&s_vlayouts[i], &L, sizeof L))
+                    break;
+            if (i == s_nvlayouts) {
+                if (s_nvlayouts == 256) {
+                    s_gf_miss[4]++;
+                    return 0;
+                }
+                s_vlayouts[s_nvlayouts++] = L;
+            }
+            s_last_vl = i;
+        }
+    }
+    *vlayout = i + 1;
+    *narrays = na;
+    *cmp_mask = cm;
+    s_gf_hit++;
+    return 1;
+}
+#endif
 
 static int ring_init(Ring *r, VkDeviceSize size, VkBufferUsageFlags usage)
 {
@@ -678,7 +857,11 @@ static int sync(void)
         c.imageExtent.depth = 1;
         if (s->sc > 1 && ensure_down(s)) {
             surf_reduce(s);
+#if defined(__ORBIS__)
+            c.imageSubresource.mipLevel = 0;
+#else
             c.imageSubresource.mipLevel = s->sc_log - 1;
+#endif
             vkCmdCopyImageToBuffer(V.cmd, s->down, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    V.stage.buf, 1, &c);
         } else {
@@ -749,6 +932,12 @@ static int sync(void)
     VT_ADD(VT_READBACK);
     V.vbuf.used = V.ubuf.used = V.stage.used = 0;
     vkResetDescriptorPool(V.dev, V.dpool, 0);
+#if defined(__ORBIS__)
+    {
+        extern void ps4_blit_reset_pool(void);
+        ps4_blit_reset_pool();
+    }
+#endif
     V.sets_used = 0;
     V.epoch++;
     V.syncs++;
@@ -1286,10 +1475,179 @@ static void destroy_fbs_of(int surf, int zsurf)
     }
 }
 
+#if defined(__ORBIS__)
+static struct {
+    int ready, failed;
+    VkRenderPass rp;
+    VkSampler samp_near, samp_lin;
+    VkDescriptorSetLayout dsl;
+    VkDescriptorPool dpool;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+} B;
+
+void ps4_blit_reset_pool(void)
+{
+    if (B.dpool)
+        vkResetDescriptorPool(V.dev, B.dpool, 0);
+}
+
+static int ps4_blit_init(void)
+{
+    static const char *const vs_src =
+        "#version 450\n"
+        "layout(location = 0) out vec2 uv;\n"
+        "void main() {\n"
+        "    float x = gl_VertexIndex == 1 ? 2.0 : 0.0;\n"
+        "    float y = gl_VertexIndex == 2 ? 2.0 : 0.0;\n"
+        "    uv = vec2(x, y);\n"
+        "    gl_Position = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *const fs_src =
+        "#version 450\n"
+        "layout(set = 0, binding = 0) uniform sampler2D tex;\n"
+        "layout(location = 0) in vec2 uv;\n"
+        "layout(location = 0) out vec4 col;\n"
+        "void main() { col = texture(tex, uv); }\n";
+    VkAttachmentDescription ad;
+    VkAttachmentReference ar = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sd;
+    VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    VkSamplerCreateInfo smci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                       VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dlci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkShaderModule vs, fs;
+    VkPipelineShaderStageCreateInfo st[2];
+    VkPipelineVertexInputStateCreateInfo vin = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    VkPipelineColorBlendAttachmentState cba;
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    VkResult r;
+
+    if (B.ready) return 1;
+    if (B.failed) return 0;
+    memset(&ad, 0, sizeof ad);
+    ad.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ad.samples = VK_SAMPLE_COUNT_1_BIT;
+    ad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    ad.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ad.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    memset(&sd, 0, sizeof sd);
+    sd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sd.colorAttachmentCount = 1;
+    sd.pColorAttachments = &ar;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &ad;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sd;
+    if (vkCreateRenderPass(V.dev, &rpci, NULL, &B.rp) != VK_SUCCESS) { B.failed = 1; return 0; }
+    smci.addressModeU = smci.addressModeV = smci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    smci.magFilter = smci.minFilter = VK_FILTER_NEAREST;
+    if (vkCreateSampler(V.dev, &smci, NULL, &B.samp_near) != VK_SUCCESS) { B.failed = 1; return 0; }
+    smci.magFilter = smci.minFilter = VK_FILTER_LINEAR;
+    if (vkCreateSampler(V.dev, &smci, NULL, &B.samp_lin) != VK_SUCCESS) { B.failed = 1; return 0; }
+    dlci.bindingCount = 1;
+    dlci.pBindings = &b;
+    if (vkCreateDescriptorSetLayout(V.dev, &dlci, NULL, &B.dsl) != VK_SUCCESS) { B.failed = 1; return 0; }
+    dpci.maxSets = 64;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(V.dev, &dpci, NULL, &B.dpool) != VK_SUCCESS) { B.failed = 1; return 0; }
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &B.dsl;
+    if (vkCreatePipelineLayout(V.dev, &plci, NULL, &B.pl) != VK_SUCCESS) { B.failed = 1; return 0; }
+    vs = make_module(vs_src, 0);
+    fs = make_module(fs_src, 1);
+    if (!vs || !fs) { B.failed = 1; return 0; }
+    memset(st, 0, sizeof st);
+    st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    vp.viewportCount = 1; vp.scissorCount = 1;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    memset(&cba, 0, sizeof cba);
+    cba.colorWriteMask = 0xF;
+    cb.attachmentCount = 1; cb.pAttachments = &cba;
+    dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
+    gp.stageCount = 2; gp.pStages = st;
+    gp.pVertexInputState = &vin; gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vp; gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms; gp.pColorBlendState = &cb;
+    gp.pDynamicState = &dy; gp.layout = B.pl; gp.renderPass = B.rp;
+    r = vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &gp, NULL, &B.pipe);
+    vkDestroyShaderModule(V.dev, vs, NULL);
+    vkDestroyShaderModule(V.dev, fs, NULL);
+    if (r != VK_SUCCESS) { B.failed = 1; return 0; }
+    B.ready = 1;
+    return 1;
+}
+
+static void ps4_blit_draw(VkImageView src_view, VkFramebuffer dst_fb, uint32_t dw, uint32_t dh, int linear)
+{
+    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkDescriptorImageInfo dii;
+    VkWriteDescriptorSet wds = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    VkViewport vp = { 0.0f, 0.0f, (float)dw, (float)dh, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, { dw, dh } };
+    VkDescriptorSet ds;
+
+    if (!B.ready) return;
+    dsai.descriptorPool = B.dpool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &B.dsl;
+    if (vkAllocateDescriptorSets(V.dev, &dsai, &ds) != VK_SUCCESS)
+        return;
+    dii.sampler = linear ? B.samp_lin : B.samp_near;
+    dii.imageView = src_view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    wds.dstSet = ds;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dii;
+    vkUpdateDescriptorSets(V.dev, 1, &wds, 0, NULL);
+    rbi.renderPass = B.rp;
+    rbi.framebuffer = dst_fb;
+    rbi.renderArea.extent.width = dw;
+    rbi.renderArea.extent.height = dh;
+    vkCmdBeginRenderPass(V.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdSetViewport(V.cmd, 0, 1, &vp);
+    vkCmdSetScissor(V.cmd, 0, 1, &sc);
+    vkCmdBindPipeline(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, B.pipe);
+    vkCmdBindDescriptorSets(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, B.pl, 0, 1, &ds, 0, NULL);
+    vkCmdDraw(V.cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(V.cmd);
+}
+#endif
+
 static void destroy_down(Surf *s)
 {
     if (!s->down)
         return;
+#if defined(__ORBIS__)
+    if (s->up_fb) { vkDestroyFramebuffer(V.dev, s->up_fb, NULL); s->up_fb = VK_NULL_HANDLE; }
+    if (s->down_fb) { vkDestroyFramebuffer(V.dev, s->down_fb, NULL); s->down_fb = VK_NULL_HANDLE; }
+    if (s->down_view) { vkDestroyImageView(V.dev, s->down_view, NULL); s->down_view = VK_NULL_HANDLE; }
+#endif
     vkDestroyImage(V.dev, s->down, NULL);
     vkFreeMemory(V.dev, s->down_mem, NULL);
     s->down = VK_NULL_HANDLE;
@@ -1299,9 +1657,37 @@ static int ensure_down(Surf *s)
 {
     if (s->down)
         return 1;
+#if defined(__ORBIS__)
+    if (!ps4_blit_init())
+        return 0;
+    if (!make_image(s->w, s->h, s->fmt,
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                    | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    &s->down, &s->down_mem)
+     || !make_view(s->down, s->fmt, VK_IMAGE_ASPECT_COLOR_BIT, &s->down_view))
+        return 0;
+    {
+        VkFramebufferCreateInfo fbi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        fbi.renderPass = B.rp;
+        fbi.attachmentCount = 1;
+        fbi.layers = 1;
+        fbi.pAttachments = &s->down_view;
+        fbi.width = s->w;
+        fbi.height = s->h;
+        if (vkCreateFramebuffer(V.dev, &fbi, NULL, &s->down_fb) != VK_SUCCESS)
+            return 0;
+        fbi.pAttachments = &s->view;
+        fbi.width = s->w * s->sc;
+        fbi.height = s->h * s->sc;
+        if (vkCreateFramebuffer(V.dev, &fbi, NULL, &s->up_fb) != VK_SUCCESS)
+            return 0;
+    }
+    return 1;
+#else
     return make_image_mips(s->w * s->sc / 2, s->h * s->sc / 2, s->fmt, s->sc_log,
                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                            &s->down, &s->down_mem);
+#endif
 }
 
 /* Box-filter the scaled image down to guest size: each halving blit's
@@ -1309,6 +1695,21 @@ static int ensure_down(Surf *s)
  * TRANSFER_SRC; leaves the down chain's last level (w x h) in TRANSFER_SRC. */
 static void surf_reduce(Surf *s)
 {
+#if defined(__ORBIS__)
+    barrier(s->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+    barrier(s->down, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    ps4_blit_draw(s->view, s->down_fb, s->w, s->h, 1);
+    barrier(s->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier(s->down, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+#else
     uint32_t l, w = s->w * s->sc, h = s->h * s->sc;
     VkImage src = s->img;
     uint32_t sl = 0;
@@ -1325,6 +1726,7 @@ static void surf_reduce(Surf *s)
         w /= 2;
         h /= 2;
     }
+#endif
 }
 
 /* Upload a surface's rows from guest memory (recorded; outside a pass). */
@@ -1357,6 +1759,24 @@ static int surf_upload(Surf *s)
     c.imageExtent.height = s->h;
     c.imageExtent.depth = 1;
     if (s->sc > 1) {
+#if defined(__ORBIS__)
+        if (!ensure_down(s))
+            return 0;
+        c.imageSubresource.mipLevel = 0;
+        barrier(s->down, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(V.cmd, V.stage.buf, s->down,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        barrier(s->down, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        barrier(s->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        ps4_blit_draw(s->down_view, s->up_fb, s->w * s->sc, s->h * s->sc, 0);
+        s->mhash = hash_bytes(guest(s->va), (size_t)s->pitch * s->h);
+        s->mepoch = V.epoch;
+        return 1;
+#else
         /* Into the w x h level, then widened to the image (nearest: each
          * guest pixel becomes a scale x scale block). */
         uint32_t last = s->sc_log - 1;
@@ -1374,6 +1794,7 @@ static int surf_upload(Surf *s)
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         blit_lv(s->down, last, s->w, s->h, s->img, 0, s->w * s->sc, s->h * s->sc,
                 VK_FILTER_NEAREST);
+#endif
     } else {
         barrier(s->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2180,6 +2601,32 @@ static VkImageView zsurf_as_color(const Nv2aTexture *t)
 
 /* The image view for texture `t`, decoded and uploaded when its guest
  * memory has changed (checked once per sync epoch). */
+static uint32_t tex_ht_hash(uint32_t offset, uint32_t w, uint32_t h,
+                            uint32_t color, uint32_t palette, uint32_t cube)
+{
+    uint32_t k = offset ^ (offset >> 12) ^ (w * 0x9e3779b1u) ^ (h * 0x85ebca77u)
+               ^ (color * 0xc2b2ae3du) ^ palette ^ (cube << 20);
+    k ^= k >> 16;
+    return k & 4095u;
+}
+
+static void tex_ht_insert(int idx)
+{
+    const Tex *c = &V.texs[idx];
+    uint32_t s = tex_ht_hash(c->offset, c->w, c->h, c->color, c->palette, c->cube);
+    while (V.tex_ht[s])
+        s = (s + 1u) & 4095u;
+    V.tex_ht[s] = (int16_t)(idx + 1);
+}
+
+static void tex_ht_rebuild(void)
+{
+    int i;
+    memset(V.tex_ht, 0, sizeof V.tex_ht);
+    for (i = 0; i < V.ntexs; i++)
+        tex_ht_insert(i);
+}
+
 static VkImageView get_tex(const Nv2aTexture *t)
 {
     uint32_t bytes = nv2a_backend_texture_bytes(t), i;
@@ -2187,6 +2634,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
     uint32_t face = cube ? nv2a_backend_texture_face_bytes(t) : 0u;
     Tex *x = NULL;
     uint64_t h;
+    uint32_t slot;
 
     if (cube)
         bytes += face * 5u;
@@ -2201,14 +2649,16 @@ static VkImageView get_tex(const Nv2aTexture *t)
         if (v)
             return v;
     }
-    for (i = 0; i < (uint32_t)V.ntexs; i++) {
-        Tex *c = &V.texs[i];
+    slot = tex_ht_hash(t->offset, t->width, t->height, t->color, t->palette, cube);
+    while (V.tex_ht[slot]) {
+        Tex *c = &V.texs[V.tex_ht[slot] - 1];
         if (c->offset == t->offset && c->w == t->width && c->h == t->height
             && c->pitch == t->pitch && c->color == t->color
             && c->palette == t->palette && c->cube == cube) {
             x = c;
             break;
         }
+        slot = (slot + 1u) & 4095u;
     }
     if (x && x->epoch == V.epoch) {
         x->last_used = V.epoch;
@@ -2231,6 +2681,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
         return x->view;
     }
     if (!x) {
+        int evicted = 0;
         if (V.ntexs == MAX_TEXS) {
             /* Evict the least recently used. Nothing in flight uses it: the
              * last sync waited for the GPU, and this epoch has not drawn
@@ -2245,6 +2696,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
             vkDestroyImageView(V.dev, x->view, NULL);
             vkDestroyImage(V.dev, x->img, NULL);
             vkFreeMemory(V.dev, x->mem, NULL);
+            evicted = 1;
         } else {
             x = &V.texs[V.ntexs++];
         }
@@ -2263,10 +2715,17 @@ static VkImageView get_tex(const Nv2aTexture *t)
          || !(cube ? make_view_cube(x->img, VK_FORMAT_B8G8R8A8_UNORM, &x->view)
                    : make_view(x->img, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
                                &x->view))) {
-            V.ntexs--;
+            if (!evicted)
+                V.ntexs--;
+            else
+                tex_ht_rebuild();
             return V.white_view;
         }
         x->epoch = (uint32_t)-1;
+        if (evicted)
+            tex_ht_rebuild();
+        else
+            tex_ht_insert((int)(x - V.texs));
     }
     {
         size_t n = (size_t)x->w * x->h * layers, fn = (size_t)x->w * x->h;
@@ -2408,12 +2867,23 @@ static int get_shader(const Nv2aVkShaderKey *k)
 {
     int i;
     char *src;
-
-    for (i = 0; i < V.nshaders; i++)
-        if (!memcmp(&V.shaders[i].key, k, sizeof *k))
-            return i;
+    uint32_t sslot;
+    {
+        const uint32_t *w = (const uint32_t *)k;
+        uint32_t h = 2166136261u;
+        for (i = 0; i < (int)(sizeof *k / 4); i++)
+            h = (h ^ w[i]) * 16777619u;
+        sslot = (h ^ (h >> 10)) & 1023u;
+    }
+    while (V.shader_ht[sslot]) {
+        int idx = V.shader_ht[sslot] - 1;
+        if (!memcmp(&V.shaders[idx].key, k, sizeof *k))
+            return idx;
+        sslot = (sslot + 1u) & 1023u;
+    }
     if (V.nshaders == MAX_SHADERS)
         return -1;
+    i = V.nshaders;
     src = nv2a_vk_gen_fragment(k);
     if (!src)
         return -1;
@@ -2424,6 +2894,7 @@ static int get_shader(const Nv2aVkShaderKey *k)
     if (!V.shaders[i].mod)
         return -1;
     V.shaders[i].key = *k;
+    V.shader_ht[sslot] = (int16_t)(i + 1);
     V.nshaders++;
     return i;
 }
@@ -2514,10 +2985,20 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
     VkGraphicsPipelineCreateInfo ci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     VkStencilOpState so;
     int i;
-
-    for (i = 0; i < V.npipes; i++)
-        if (!memcmp(&V.pipes[i].key, k, sizeof *k))
-            return V.pipes[i].p;
+    uint32_t pslot;
+    {
+        const uint32_t *w = (const uint32_t *)k;
+        uint32_t h = 2166136261u;
+        for (i = 0; i < (int)(sizeof *k / 4); i++)
+            h = (h ^ w[i]) * 16777619u;
+        pslot = (h ^ (h >> 13)) & 8191u;
+    }
+    while (V.pipe_ht[pslot]) {
+        int idx = V.pipe_ht[pslot] - 1;
+        if (!memcmp(&V.pipes[idx].key, k, sizeof *k))
+            return V.pipes[idx].p;
+        pslot = (pslot + 1u) & 8191u;
+    }
     if (V.npipes == MAX_PIPES)
         return VK_NULL_HANDLE;
 
@@ -2541,6 +3022,45 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
     }
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vb;
+#if defined(__ORBIS__)
+    VkVertexInputBindingDescription gvb[16];
+    if (k->vlayout) {
+        /* GPU fetch: compact active array bindings 0..na-1 from guest RAM;
+         * if any input is constant, binding na is the per-instance block
+         * (total bindings always <= 16). */
+        const VLayout *L = &s_vlayouts[k->vlayout - 1];
+        uint32_t nb = 0, cb;
+        for (i = 0; i < 16; i++) {
+            if (L->fmt[i]) {
+                gvb[nb].binding = nb;
+                gvb[nb].stride = L->stride[i];
+                gvb[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+                va[i].location = (uint32_t)i;
+                va[i].binding = nb;
+                va[i].format = (VkFormat)L->fmt[i];
+                va[i].offset = L->aoff[i];
+                nb++;
+            }
+        }
+        if (nb < 16) {
+            cb = nb++;
+            gvb[cb].binding = cb;
+            gvb[cb].stride = 256;
+            gvb[cb].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+            for (i = 0; i < 16; i++) {
+                if (!L->fmt[i]) {
+                    va[i].location = (uint32_t)i;
+                    va[i].binding = cb;
+                    va[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                    va[i].offset = (uint32_t)(i * 16);
+                }
+            }
+        }
+        vi.vertexBindingDescriptionCount = nb;
+        vi.pVertexBindingDescriptions = gvb;
+        nva = 16;
+    }
+#endif
     vi.vertexAttributeDescriptionCount = nva;
     vi.pVertexAttributeDescriptions = va;
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2606,6 +3126,7 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
                                   &V.pipes[V.npipes].p) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     V.pipes[V.npipes].key = *k;
+    V.pipe_ht[pslot] = (int16_t)(V.npipes + 1);
     return V.pipes[V.npipes++].p;
 }
 
@@ -2815,6 +3336,20 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     VkDeviceSize ioff = 0, vshoff = 0;
     uint32_t dyn[2];
 
+#if defined(__ORBIS__)
+    /* GPU vertex fetch: the vertices stay in guest RAM; the ring takes the
+     * constant block and the title's own indices. */
+    int gf = 0;
+    uint32_t gf_layout = 0, gf_narrays = 0, gf_cmp_mask = 0;
+    VkDeviceSize gf_offs[16];
+    float gf_konst[16][4];
+    if (vsh && vsh->gather && vsh->nindices > 36
+        && gfetch_build((const Nv2aGatherRec *)vsh->gather, &gf_layout, &gf_narrays,
+                        &gf_cmp_mask, gf_offs, gf_konst)) {
+        gf = 1;
+        vbytes = 256 + (VkDeviceSize)vsh->nindices * 4 + 16;
+    }
+#endif
     s_dd[0]++;
     if (!b->count || vbytes > V.vbuf.size || (b->vsh && !vsh)) {
         s_dd[b->count ? (vbytes > V.vbuf.size ? 2 : 3) : 1]++;
@@ -2911,6 +3446,9 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     un.misc[0] = (float)(rs->alpha_ref & 0xFF);
 
     memset(&pk, 0, sizeof pk);
+#if defined(__ORBIS__)
+    pk.vlayout = gf ? gf_layout : 0;
+#endif
     pk.shader = (uint32_t)get_shader(&sk);
     if ((int)pk.shader < 0)
         return;
@@ -2963,33 +3501,71 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     const void *vsrc = &vu;
     size_t vsz = sizeof vu;
     void *vm = NULL;
-    int vsh_new = 0;
+    int vsh_new = 0, vsh_direct = 0;
+    uint32_t vsh_ninstr = 0;
+    float vsh_p0[4], vsh_p1[4];
     if (vsh) {
         uint32_t ninstr = vsh->ninstr > 136 ? 136 : vsh->ninstr;
-        float *p0, *p1;
-        if (vsh->ffp_f) {                       /* fixed function: its own block */
-            memcpy(fu.f, vsh->ffp_f, sizeof fu.f);
-            memcpy(fu.k, vsh->ffp_k, sizeof fu.k);
-            p0 = fu.p0; p1 = fu.p1;
-            vsrc = &fu;
+        if (vsh->ffp_f) {
             vsz = sizeof fu;
             ninstr = 0;
         } else {
-            memset(&vu, 0, sizeof vu);
-            memcpy(vu.c, vsh->constants, sizeof vu.c);
-            memcpy(vu.prog, vsh->program, (size_t)ninstr * 16);
-            p0 = vu.p0; p1 = vu.p1;
+            vsz = sizeof vu;
         }
-        p0[0] = vsh->aa_sx;
-        p0[1] = vsh->aa_sy;
-        p0[2] = (float)ninstr;
-        p0[3] = vsh->fog_enable ? 1.0f : 0.0f;
-        p1[0] = (float)vsh->fog_mode;
-        p1[1] = vsh->fog_param[0];
-        p1[2] = vsh->fog_param[1];
-        p1[3] = 0.0f;
-        vsh_new = !(V.vsh_last_valid && V.vsh_last_epoch == V.epoch
-                    && V.vsh_last_size == vsz && !memcmp(vsrc, &V.vsh_last, vsz));
+        vsh_ninstr = ninstr;
+        vsh_p0[0] = vsh->aa_sx;
+        vsh_p0[1] = vsh->aa_sy;
+        vsh_p0[2] = (float)ninstr;
+        vsh_p0[3] = vsh->fog_enable ? 1.0f : 0.0f;
+        vsh_p1[0] = (float)vsh->fog_mode;
+        vsh_p1[1] = vsh->fog_param[0];
+        vsh_p1[2] = vsh->fog_param[1];
+#if defined(__ORBIS__)
+        vsh_p1[3] = gf ? (float)gf_cmp_mask : 0.0f;
+#else
+        vsh_p1[3] = 0.0f;
+#endif
+        vsh_new = 1;
+        if (!vsh->ffp_f && vsh->prog_rev && vsh->const_rev) {
+            vsh_direct = 1;
+            if (V.vsh_last_valid && V.vsh_last_epoch == V.epoch && V.vsh_last_size == vsz
+                && V.vsh_last_prog_rev == vsh->prog_rev
+                && V.vsh_last_const_rev == vsh->const_rev
+                && !memcmp(V.vsh_last_p0, vsh_p0, 16)
+                && !memcmp(V.vsh_last_p1, vsh_p1, 16))
+                vsh_new = 0;
+        } else if (V.vsh_last_valid && V.vsh_last_epoch == V.epoch && V.vsh_last_size == vsz) {
+            if (vsh->ffp_f) {
+                const Nv2aVkFfpUniforms *lf = (const Nv2aVkFfpUniforms *)(const void *)&V.vsh_last;
+                if (!memcmp(lf->p0, vsh_p0, 16) && !memcmp(lf->p1, vsh_p1, 16)
+                    && !memcmp(lf->k, vsh->ffp_k, sizeof lf->k)
+                    && !memcmp(lf->f, vsh->ffp_f, sizeof lf->f))
+                    vsh_new = 0;
+            } else {
+                const Nv2aVkVshUniforms *lv = (const Nv2aVkVshUniforms *)(const void *)&V.vsh_last;
+                if (!memcmp(lv->p0, vsh_p0, 16) && !memcmp(lv->p1, vsh_p1, 16)
+                    && !memcmp(lv->prog, vsh->program, (size_t)ninstr * 16)
+                    && !memcmp(lv->c, vsh->constants, sizeof lv->c))
+                    vsh_new = 0;
+            }
+        }
+        if (vsh_new && !vsh_direct) {
+            if (vsh->ffp_f) {
+                memcpy(fu.f, vsh->ffp_f, sizeof fu.f);
+                memcpy(fu.k, vsh->ffp_k, sizeof fu.k);
+                memcpy(fu.p0, vsh_p0, 16);
+                memcpy(fu.p1, vsh_p1, 16);
+                vsrc = &fu;
+            } else {
+                memcpy(vu.c, vsh->constants, sizeof vu.c);
+                memcpy(vu.prog, vsh->program, (size_t)ninstr * 16);
+                memcpy(vu.p0, vsh_p0, 16);
+                memcpy(vu.p1, vsh_p1, 16);
+                vsrc = &vu;
+            }
+        } else if (!vsh_direct) {
+            vsrc = &V.vsh_last;
+        }
         vshoff = V.vsh_last_off;
     }
 
@@ -3018,19 +3594,50 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     }
     memcpy(um, &un, sizeof un);
     if (vsh) {
-        if (vsh->gather_fn) {
-            BE_STATE(1);
-            vsh->gather_fn(vsh->gather, (float (*)[16][4])(void *)gv);
-            BE_STATE(6);
+#if defined(__ORBIS__)
+        if (gf) {
+            /* The constant block, then the guest vertex index of each corner. */
+            const Nv2aGatherRec *g = (const Nv2aGatherRec *)vsh->gather;
+            uint32_t *ix = (uint32_t *)((uint8_t *)gv + 256), k2;
+            memcpy(gv, gf_konst, 256);
+            if (!g->nu) {
+                memcpy(ix, vsh->indices, (size_t)vsh->nindices * 4);
+            } else {
+                for (k2 = 0; k2 < vsh->nindices; k2++)
+                    ix[k2] = g->data[vsh->indices[k2]];
+            }
+            ioff = voff + 256;
+        } else
+#endif
+        {
+            if (vsh->gather_fn) {
+                BE_STATE(1);
+                vsh->gather_fn(vsh->gather, (float (*)[16][4])(void *)gv);
+                BE_STATE(6);
+            }
+            else
+                memcpy(gv, vsh->inputs, (size_t)vsh->ninputs * 256);
+            ioff = voff + (VkDeviceSize)vsh->ninputs * 256;
+            memcpy((uint8_t *)gv + (size_t)vsh->ninputs * 256, vsh->indices,
+                   (size_t)vsh->nindices * 4);
         }
-        else
-            memcpy(gv, vsh->inputs, (size_t)vsh->ninputs * 256);
-        ioff = voff + (VkDeviceSize)vsh->ninputs * 256;
-        memcpy((uint8_t *)gv + (size_t)vsh->ninputs * 256, vsh->indices,
-               (size_t)vsh->nindices * 4);
         if (vm) {
-            memcpy(vm, vsrc, vsz);
-            memcpy(&V.vsh_last, vsrc, vsz);
+            if (vsh_direct) {
+                Nv2aVkVshUniforms *dv = (Nv2aVkVshUniforms *)vm;
+                memcpy(dv->c, vsh->constants, sizeof dv->c);
+                memcpy(dv->prog, vsh->program, (size_t)vsh_ninstr * 16);
+                memcpy(dv->p0, vsh_p0, 16);
+                memcpy(dv->p1, vsh_p1, 16);
+                V.vsh_last_prog_rev = vsh->prog_rev;
+                V.vsh_last_const_rev = vsh->const_rev;
+                memcpy(V.vsh_last_p0, vsh_p0, 16);
+                memcpy(V.vsh_last_p1, vsh_p1, 16);
+            } else {
+                memcpy(vm, vsrc, vsz);
+                memcpy(&V.vsh_last, vsrc, vsz);
+                V.vsh_last_prog_rev = 0;
+                V.vsh_last_const_rev = 0;
+            }
             V.vsh_last_size = vsz;
             V.vsh_last_off = vshoff;
             V.vsh_last_epoch = V.epoch;
@@ -3068,19 +3675,43 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     td_ = vt_now();
     BE_STATE(3);
 #if defined(__ORBIS__)
-    /* The same textures, samplers and block sizes as the last draw this
-     * epoch (the pool resets at a sync): its set, with new dynamic offsets. */
-    static VkDescriptorSet ds_last;
-    static VkImageView ds_views[4], ds_cviews[4];
-    static VkSampler ds_samps[4];
-    static VkDeviceSize ds_vsz;
-    static uint32_t ds_epoch;
-    if (ds_last && ds_epoch == V.epoch && ds_vsz == (VkDeviceSize)vsz
-        && !memcmp(ds_views, views, sizeof ds_views)
-        && !memcmp(ds_cviews, cviews, sizeof ds_cviews)
-        && !memcmp(ds_samps, samps, sizeof ds_samps)) {
-        set = ds_last;
-        goto have_set;
+    /* Per-epoch descriptor set hash cache (2048 slots): every unique
+     * (views[4], cviews[4], samps[4], vsz) is allocated and updated once per
+     * epoch instead of once per draw. */
+    typedef struct {
+        VkDescriptorSet set;
+        VkImageView views[4], cviews[4];
+        VkSampler samps[4];
+        VkDeviceSize vsz;
+        uint32_t epoch;
+    } DsEntry;
+    static DsEntry ds_ht[2048];
+    uint32_t ds_slot;
+    {
+        uint64_t dh = (uint64_t)vsz * 0x9e3779b97f4a7c15ull;
+        for (st = 0; st < 4; st++) {
+            dh = (dh ^ (uint64_t)(uintptr_t)views[st]) * 0x100000001b3ull;
+            dh = (dh ^ (uint64_t)(uintptr_t)cviews[st]) * 0x100000001b3ull;
+            dh = (dh ^ (uint64_t)(uintptr_t)samps[st]) * 0x100000001b3ull;
+        }
+        ds_slot = (uint32_t)((dh ^ (dh >> 16)) & 2047u);
+    }
+    {
+        uint32_t probe;
+        for (probe = 0; probe < 8; probe++) {
+            DsEntry *e = &ds_ht[(ds_slot + probe) & 2047u];
+            if (e->epoch != V.epoch) {
+                ds_slot = (ds_slot + probe) & 2047u;
+                break;
+            }
+            if (e->vsz == (VkDeviceSize)vsz
+                && !memcmp(e->views, views, sizeof e->views)
+                && !memcmp(e->cviews, cviews, sizeof e->cviews)
+                && !memcmp(e->samps, samps, sizeof e->samps)) {
+                set = e->set;
+                goto have_set;
+            }
+        }
     }
 #endif
     dai.descriptorPool = V.dpool;
@@ -3125,12 +3756,15 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     w[3].pBufferInfo = &bi9;
     vkUpdateDescriptorSets(V.dev, 4, w, 0, NULL);
 #if defined(__ORBIS__)
-    ds_last = set;
-    ds_epoch = V.epoch;
-    ds_vsz = (VkDeviceSize)vsz;
-    memcpy(ds_views, views, sizeof ds_views);
-    memcpy(ds_cviews, cviews, sizeof ds_cviews);
-    memcpy(ds_samps, samps, sizeof ds_samps);
+    {
+        DsEntry *e = &ds_ht[ds_slot];
+        e->set = set;
+        e->epoch = V.epoch;
+        e->vsz = (VkDeviceSize)vsz;
+        memcpy(e->views, views, sizeof e->views);
+        memcpy(e->cviews, cviews, sizeof e->cviews);
+        memcpy(e->samps, samps, sizeof e->samps);
+    }
 have_set:
 #endif
     s_dt_desc += vt_now() - td_;
@@ -3175,6 +3809,23 @@ have_set:
     dyn[1] = (uint32_t)vshoff;            /* binding 9; 0 when unused */
     vkCmdBindDescriptorSets(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, V.layout, 0, 1,
                             &set, 2, dyn);
+#if defined(__ORBIS__)
+    if (gf) {
+        VkBuffer bufs[16];
+        VkDeviceSize o2[16];
+        uint32_t nb;
+        for (nb = 0; nb < gf_narrays; nb++) {
+            bufs[nb] = s_gram_buf;
+            o2[nb] = gf_offs[nb];
+        }
+        if (gf_narrays < 16) {
+            bufs[nb] = V.vbuf.buf;
+            o2[nb] = voff;
+            nb++;
+        }
+        vkCmdBindVertexBuffers(V.cmd, 0, nb, bufs, o2);
+    } else
+#endif
     vkCmdBindVertexBuffers(V.cmd, 0, 1, &V.vbuf.buf, &voff);
     if (vsh)
         vkCmdBindIndexBuffer(V.cmd, V.vbuf.buf, ioff, VK_INDEX_TYPE_UINT32);
@@ -3300,6 +3951,15 @@ static void vk_present_sync(void)
                 "texture decode+stage %.0f, surface hash %.0f, display %.0f, syncs for texture reads %.0f\n",
                 s_vt[VT_SUBMIT] * 1e3, s_vt[VT_READBACK] * 1e3, s_vt[VT_TEXHASH] * 1e3, s_vt[VT_DECODE] * 1e3,
                 s_vt[VT_REFRESH] * 1e3, s_vt[VT_DISPLAY] * 1e3, s_vt[VT_FLUSHSYNC] * 1e3);
+#if defined(__ORBIS__)
+        if (s_gfetch == 1) {
+            fprintf(stderr, "[nv2a-vk] gfetch 60f: hit %u, miss inline %u fmt %u (last t=%u sz=%u) align %u range %u full %u, layouts %u\n",
+                    s_gf_hit, s_gf_miss[0], s_gf_miss[1], s_gf_mtype, s_gf_msize,
+                    s_gf_miss[2], s_gf_miss[3], s_gf_miss[4], s_nvlayouts);
+            s_gf_hit = 0;
+            memset(s_gf_miss, 0, sizeof s_gf_miss);
+        }
+#endif
         memset(s_vt, 0, sizeof s_vt);
         memset(vprev, 0, sizeof vprev);
         t0 = t;
@@ -3775,17 +4435,17 @@ static int disp_init(void)
 }
 
 /* The source image, w x h; remade when the frame size changes. */
-static int disp_source(uint32_t w, uint32_t h)
+static int disp_source(uint32_t w, uint32_t h, int need_up)
 {
     VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     VkDescriptorImageInfo dii;
     VkWriteDescriptorSet wds = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 
-    if (D.src && D.sw == w && D.sh == h)
+    if (D.src && D.sw == w && D.sh == h && (!need_up || (VkDeviceSize)w * h * 4 <= D.up.size))
         return 1;
-    /* The upload buffer: one frame of B8G8R8A8, grown when a frame needs more. */
-    if ((VkDeviceSize)w * h * 4 > D.up.size) {
+    /* The upload buffer: one frame of B8G8R8A8, grown when a CPU frame needs more. */
+    if (need_up && (VkDeviceSize)w * h * 4 > D.up.size) {
         if (D.up.buf) {
             vkUnmapMemory(V.dev, D.up.mem);
             vkDestroyBuffer(V.dev, D.up.buf, NULL);
@@ -3866,9 +4526,12 @@ int nv2a_vk_display_surface(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h)
         if ((s->va & 0x0FFFFFFFu) != (va & 0x0FFFFFFFu) || s->pitch != pitch)
             continue;
         same = hash_bytes(guest(s->va), (size_t)s->pitch * s->h) == s->mhash;
-        if (w && same && s->bpp == 4 && s->fmt == VK_FORMAT_B8G8R8A8_UNORM && s->sc == 1
+        if (w && same && s->bpp == 4 && s->fmt == VK_FORMAT_B8G8R8A8_UNORM
+#if !defined(__ORBIS__)
+            && s->sc == 1
+#endif
             && !s->swz && s->w >= w && s->h >= h && !s->dirty)
-            r = display_frame(NULL, s, w, h, 4);
+            r = display_frame(NULL, s, w * s->sc, h * s->sc, 4);
         else if (s->stale && same)
             sync_mem();                 /* written back, for guest memory's frame */
         else if (s->stale)
@@ -3947,7 +4610,7 @@ static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint
         s_disp_inflight = 0;
     }
 #endif
-    if (!disp_source(w, h))
+    if (!disp_source(w, h, gs == NULL))
         return 0;
     if (vkAcquireNextImageKHR(V.dev, D.swap, UINT64_MAX, D.acq, VK_NULL_HANDLE, &idx) != VK_SUCCESS)
         return 0;
@@ -4033,12 +4696,19 @@ static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint
     rbi.clearValueCount = 1;
     rbi.pClearValues = &clr;
     vkCmdBeginRenderPass(D.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    /* 4:3, as tall as the output, centred. */
-    dh = D.ext.height;
-    dw = dh * 4 / 3;
-    if (dw > D.ext.width) {
-        dw = D.ext.width;
-        dh = dw * 3 / 4;
+    /* 16:9 when RECOMP_VIDEO_WIDESCREEN=1, else 4:3, as tall as the output, centred. */
+    {
+        static int wide = -1;
+        if (wide < 0) {
+            const char *e = getenv("RECOMP_VIDEO_WIDESCREEN");
+            wide = e && strcmp(e, "1") == 0;
+        }
+        dh = D.ext.height;
+        dw = wide ? (dh * 16 / 9) : (dh * 4 / 3);
+        if (dw > D.ext.width) {
+            dw = D.ext.width;
+            dh = wide ? (dw * 9 / 16) : (dw * 3 / 4);
+        }
     }
     vp.x = (float)((D.ext.width - dw) / 2);
     vp.y = (float)((D.ext.height - dh) / 2);

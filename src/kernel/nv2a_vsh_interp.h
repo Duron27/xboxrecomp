@@ -63,5 +63,6 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
 uint32_t nv2a_vsh_trace_program(int *uses_arl);
 int nv2a_vsh_program_span(const uint32_t (**prog)[4], uint32_t *count,
                           const float (**consts)[4]);
+void nv2a_vsh_revisions(uint32_t *prog_rev, uint32_t *const_rev);
 
 #endif

@@ -403,11 +403,47 @@ static volatile uint32_t *s_walk_get_reg;
 
 static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 {
+#if defined(__ORBIS__)
+    extern void nv2a_pb_exec_idx16_burst(const uint32_t *src, uint32_t count);
+    extern void nv2a_pb_exec_idx32_burst(const uint32_t *src, uint32_t count);
+    static int s_pb_quiet = -1;
+    if (s_pb_quiet < 0) {
+        const char *e = getenv("RECOMP_LOG");
+        s_pb_quiet = e && !strcmp(e, "quiet");
+    }
+    if (s_pb_quiet && s_exec_enabled && s_pend_noninc && s_pend_subch == 0
+        && (s_pend_method == 0x1800u || s_pend_method == 0x1808u)) {
+        while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
+            uint32_t end = (put > s_get && put <= PB_RAM_BYTES) ? put : PB_RAM_BYTES;
+            uint32_t avail = (end - s_get) >> 2;
+            uint32_t take = s_pend_left < avail ? s_pend_left : avail;
+            const uint32_t *src = (const uint32_t *)XBOX_VA8(0x80000000u | s_get);
+            if (!take)
+                break;
+            if (s_pend_method == 0x1800u)
+                nv2a_pb_exec_idx16_burst(src, take);
+            else
+                nv2a_pb_exec_idx32_burst(src, take);
+            s_get = (s_get + take * 4u) & PB_PHYS_MASK;
+            s_pend_i += take;
+            s_pend_left -= take;
+            *words += take;
+            if (s_walk_get_reg) {
+                xbox_st_le32((void *)s_walk_get_reg, s_get);
+                s_pub = s_get;
+            }
+        }
+        return;
+    }
+#endif
     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
         uint32_t param = xbox_rd32((0x80000000u | s_get));
 
-        note(s_pend_subch, m);
+#if defined(__ORBIS__)
+        if (!s_pb_quiet)
+#endif
+            note(s_pend_subch, m);
         /* Same walk, two consumers: the survey counts, the executor
          * acts. Keeping them on one decode means they can never
          * disagree about what the stream said. */

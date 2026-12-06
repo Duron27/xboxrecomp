@@ -2404,10 +2404,19 @@ static int anon_map_fd(const char *name)
 int32_t sceKernelAllocateDirectMemory(off_t, off_t, size_t, size_t, int32_t, off_t *);
 int32_t sceKernelMapDirectMemory(void **, size_t, int32_t, int32_t, off_t, size_t);
 int32_t sceKernelReleaseDirectMemory(off_t, size_t);
+int32_t sceKernelMprotect(const void *, size_t, int);
+int32_t sceKernelQueryMemoryProtection(void *, void **, void **, int32_t *);
 size_t  sceKernelGetDirectMemorySize(void);
 #define PS4_DMEM_ALIGN   (64u << 10)
 #define PS4_PROT_CPU_RW  0x03
 #define PS4_MAP_FIXED    0x10
+
+static void *s_ps4_gpu_ram_alias;
+
+void *xbox_ps4_gpu_ram_alias(void)
+{
+    return s_ps4_gpu_ram_alias;
+}
 
 static int ps4_dmem_usable(void)
 {
@@ -2545,8 +2554,30 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
     if (o->dmem >= 0) {
         void *a = baseAddr;
         (void)flags; (void)placeholder;
+        /* RECOMP_PS4_GPU_RAM=1: the views GPU-readable and -writable too
+         * (SCE_KERNEL_PROT_GPU_READ | GPU_WRITE), for a back end that reads
+         * the title's vertex buffers where they are. Experimental. */
+        static int gpu_ram = -1;
+        int vprot;
+        if (gpu_ram < 0) {
+            const char *e = getenv("RECOMP_PS4_GPU_RAM");
+            gpu_ram = e && e[0] == '1';
+        }
+        if (gpu_ram && !s_ps4_gpu_ram_alias && off == 0 && len == 0x04000000u) {
+            void *ga = NULL;
+            int32_t gr = sceKernelMapDirectMemory(&ga, len, PS4_PROT_CPU_RW | 0x30, 0,
+                                                  (off_t)o->dmem, PS4_DMEM_ALIGN);
+            if (gr == 0 && ga) {
+                s_ps4_gpu_ram_alias = ga;
+                fprintf(stderr, "[w32] GPU RAM alias %p+%#zx (dmem %#llx)\n",
+                        ga, (size_t)len, (unsigned long long)o->dmem);
+            } else {
+                fprintf(stderr, "[w32] GPU RAM alias map failed: %#x\n", gr);
+            }
+        }
+        vprot = PS4_PROT_CPU_RW;
         if (off < 0 || (SIZE_T)off + len > o->map_size
-            || sceKernelMapDirectMemory(&a, len, PS4_PROT_CPU_RW, baseAddr ? PS4_MAP_FIXED : 0,
+            || sceKernelMapDirectMemory(&a, len, vprot, baseAddr ? PS4_MAP_FIXED : 0,
                                         (off_t)o->dmem + off, baseAddr ? 0 : PS4_DMEM_ALIGN) != 0
             || (baseAddr && a != baseAddr)) {
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);

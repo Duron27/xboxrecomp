@@ -42,7 +42,8 @@ static uint32_t s_cxt_write;
 static int      s_const_trace = -1;      /* RECOMP_VSH_DUMP: constant traffic */
 /* Changes whenever the program memory or the start slot does, so the decoded
  * copy below knows when to decode again. */
-static uint32_t s_program_revision;
+static uint32_t s_program_revision = 1;
+static uint32_t s_const_revision = 1;
 
 static int vsh_dump_enabled(void)
 {
@@ -68,7 +69,7 @@ void nv2a_vsh_program_word(uint32_t word)
 {
     if (s_load_slot < NV2A_VSH_SLOTS) {
         s_program[s_load_slot][s_load_word] = word;
-        s_program_revision++;
+        if (!++s_program_revision) s_program_revision = 1;
     }
     if (++s_load_word == 4) {
         s_load_word = 0;
@@ -80,7 +81,7 @@ void nv2a_vsh_set_start_slot(uint32_t slot)
 {
     if (s_start_slot != slot) {
         s_start_slot = slot;
-        s_program_revision++;
+        if (!++s_program_revision) s_program_revision = 1;
     }
 }
 void nv2a_vsh_set_cxt_write(uint32_t enable) { s_cxt_write = enable; }
@@ -103,8 +104,10 @@ void nv2a_vsh_set_constant_load(uint32_t index)
 void nv2a_vsh_constant_word(uint32_t comp, uint32_t word)
 {
     s_const_word = comp & 3;
-    if (s_const_load < NV2A_VSH_CONSTANTS)
+    if (s_const_load < NV2A_VSH_CONSTANTS) {
         memcpy(&s_const[s_const_load][s_const_word], &word, 4);
+        if (!++s_const_revision) s_const_revision = 1;
+    }
     else if (vsh_dump_enabled()) {
         static int warned;
         if (warned++ < 8)
@@ -126,16 +129,24 @@ void nv2a_vsh_constant_word(uint32_t comp, uint32_t word)
 
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
-    if (index < NV2A_VSH_CONSTANTS)
+    if (index < NV2A_VSH_CONSTANTS) {
         memcpy(s_const[index], v, sizeof s_const[index]);
+        if (!++s_const_revision) s_const_revision = 1;
+    }
 }
 
 void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
 {
     if (slot < NV2A_VSH_SLOTS) {
         memcpy(s_program[slot], words, sizeof s_program[slot]);
-        s_program_revision++;
+        if (!++s_program_revision) s_program_revision = 1;
     }
+}
+
+void nv2a_vsh_revisions(uint32_t *prog_rev, uint32_t *const_rev)
+{
+    if (prog_rev) *prog_rev = s_program_revision;
+    if (const_rev) *const_rev = s_const_revision;
 }
 
 /* ---- disassembly (RECOMP_VSH_DUMP) --------------------------------------- */

@@ -117,6 +117,22 @@ typedef struct {
     uint32_t control0;
 } Nv2aRenderState;
 
+/* The PS4 gather record (nv2a_pb_exec.c gather_run): what the back end
+ * needs to read a batch's vertices from guest memory itself -- the vertex
+ * arrays as the title set them, the current values, which arrays fixed
+ * function reads its colour and first texture coordinates from, and the
+ * unique guest vertex indices (then, for INLINE_ARRAY, the payload). */
+typedef struct { uint32_t offset, type, size, stride; } Nv2aAttr;
+typedef struct {
+    Nv2aAttr   attr[16];
+    float      imm[16][4];
+    uint32_t   ffp, ffp_need;
+    int32_t    color_slot, tc0_slot;
+    uint32_t   inline_active, inline_count;
+    uint32_t   nu;
+    uint32_t   data[];
+} Nv2aGatherRec;
+
 /* A batch whose vertex program the back end runs itself (Nv2aBackend.
  * gpu_vertex_programs). The executor gathers each distinct vertex's sixteen
  * inputs as floats and the triangle list that indexes them; the program and
@@ -149,6 +165,7 @@ typedef struct {
     const void       *gather;
     uint32_t          gather_bytes;
     void            (*gather_fn)(const void *gather, float (*out)[16][4]);
+    uint32_t          prog_rev, const_rev;  /* non-zero: revision counters */
 } Nv2aVshBatch;
 
 typedef struct {

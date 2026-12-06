@@ -4412,15 +4412,7 @@ static void ffp_gather(uint32_t ix, float (*v)[4])
  * frame, does a fraction of the work. Guest memory is still the title's
  * when the back end reads it: every semaphore release drains the pipe
  * before the title can see it and reuse a buffer. */
-typedef struct {
-    VertexAttr attr[NV_VERTEX_ATTRS];
-    float      imm[NV_VERTEX_ATTRS][4];
-    uint32_t   ffp, ffp_need;
-    int32_t    color_slot, tc0_slot;
-    uint32_t   inline_active, inline_count;
-    uint32_t   nu;
-    uint32_t   data[];      /* nu indices, then inline_count payload words */
-} GatherRec;
+typedef Nv2aGatherRec GatherRec;   /* nv2a_backend.h: attr[] is VertexAttr's layout */
 
 static int gather_fetch(const GatherRec *g, const VertexAttr *a, uint32_t index, float out[4])
 {
@@ -4486,30 +4478,30 @@ static void gather_run(const void *rec, float (*out)[16][4])
         uint32_t ix = g->data[u];
         float (*v)[4] = out[u];
         if (g->ffp) {
-            gather_fetch(g, &g->attr[0], ix, v[0]);
+            gather_fetch(g, (const VertexAttr *)&g->attr[0], ix, v[0]);
             if (g->ffp_need & (1u << 1))
-                gather_fetch(g, &g->attr[1], ix, v[1]);
+                gather_fetch(g, (const VertexAttr *)&g->attr[1], ix, v[1]);
             if (g->ffp_need & (1u << 2)) {
                 v[2][0] = 0; v[2][1] = 0; v[2][2] = 1; v[2][3] = 0;
                 if (!g->attr[2].size)
                     memcpy(v[2], g->imm[2], sizeof v[2]);
                 else
-                    gather_fetch(g, &g->attr[2], ix, v[2]);
+                    gather_fetch(g, (const VertexAttr *)&g->attr[2], ix, v[2]);
             }
-            gather_fetch(g, &g->attr[g->color_slot], ix, v[3]);
+            gather_fetch(g, (const VertexAttr *)&g->attr[g->color_slot], ix, v[3]);
             if (g->ffp_need & (1u << 4))
-                gather_fetch(g, &g->attr[4], ix, v[4]);
+                gather_fetch(g, (const VertexAttr *)&g->attr[4], ix, v[4]);
             if (g->ffp_need & (1u << 5))
-                gather_fetch(g, &g->attr[5], ix, v[5]);
-            gather_fetch(g, &g->attr[g->tc0_slot], ix, v[9]);
+                gather_fetch(g, (const VertexAttr *)&g->attr[5], ix, v[5]);
+            gather_fetch(g, (const VertexAttr *)&g->attr[g->tc0_slot], ix, v[9]);
             for (a = 1; a < 4; a++)
-                gather_fetch(g, &g->attr[9 + a], ix, v[9 + a]);
+                gather_fetch(g, (const VertexAttr *)&g->attr[9 + a], ix, v[9 + a]);
         } else {
             for (a = 0; a < NV2A_VSH_INPUTS; a++) {
                 if (!g->attr[a].size && a < NV_VERTEX_ATTRS)
                     memcpy(v[a], g->imm[a], sizeof v[a]);
                 else
-                    gather_fetch(g, &g->attr[a], ix, v[a]);
+                    gather_fetch(g, (const VertexAttr *)&g->attr[a], ix, v[a]);
             }
         }
     }
@@ -4570,51 +4562,68 @@ static int raster_batch_program_gpu(void)
         }
     }
 #if defined(__ORBIS__)
+    int gf_raw = 0;
     {   /* RECOMP_GATHER_ON_BACKEND=0: the walker gathers, as before */
-        static int want = -1;
+        static int want = -1, gfetch_on = -1;
         if (want < 0) {
             const char *e = getenv("RECOMP_GATHER_ON_BACKEND");
+            const char *gf = getenv("RECOMP_VK_GPU_FETCH");
+            const char *gr = getenv("RECOMP_PS4_GPU_RAM");
             want = !(e && e[0] == '0');
+            gfetch_on = (gf && gf[0] == '1') && (gr && gr[0] == '1');
             if (want)
                 s_grec = (GatherRec *)malloc(sizeof *s_grec
                                              + ((size_t)NV_MAX_INDICES + NV_MAX_INLINE) * 4);
         }
+        /* When GPU vertex fetch is active and the batch is not inline (and
+         * larger than small dynamic UI/menu quads), skip vertex deduplication:
+         * triangulate guest indices directly into gv_vidx and send nu=0. */
+        if (s_grec && gfetch_on && !s_gpu.inline_active && n > 36)
+            gf_raw = 1;
     }
+    if (!gf_raw)
 #endif
-    if (++batch_id == 0) {
-        memset(gv_stamp, 0, 65536 * sizeof *gv_stamp);
-        batch_id = 1;
-    }
-    /* Distinct vertices, as the post-transform cache in
-     * raster_batch_program: the inputs depend only on the index. */
-    for (i = 0; i < n; i++) {
-        uint32_t ix = s_gpu.idx[i];
-        if (ix < 65536 && gv_stamp[ix] == batch_id) {
-            gv_slot[i] = gv_where[ix];
-            continue;
+    {
+        if (++batch_id == 0) {
+            memset(gv_stamp, 0, 65536 * sizeof *gv_stamp);
+            batch_id = 1;
         }
-#if defined(__ORBIS__)
-        if (s_grec)
-            s_grec->data[nu] = ix;          /* gathered by the back end */
-        else
-#endif
-        if (ffp)
-            ffp_gather(ix, gv_vin[nu]);
-        else
-            for (a = 0; a < NV2A_VSH_INPUTS; a++) {
-                if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
-                    memcpy(gv_vin[nu][a], s_gpu.imm_attr[a], sizeof gv_vin[nu][a]);
-                else
-                    fetch_attr(&s_gpu.attr[a], ix, gv_vin[nu][a]);
+        /* Distinct vertices, as the post-transform cache in
+         * raster_batch_program: the inputs depend only on the index. */
+        for (i = 0; i < n; i++) {
+            uint32_t ix = s_gpu.idx[i];
+            if (ix < 65536 && gv_stamp[ix] == batch_id) {
+                gv_slot[i] = gv_where[ix];
+                continue;
             }
-        gv_slot[i] = nu;
-        if (ix < 65536) {
-            gv_stamp[ix] = batch_id;
-            gv_where[ix] = nu;
+#if defined(__ORBIS__)
+            if (s_grec)
+                s_grec->data[nu] = ix;          /* gathered by the back end */
+            else
+#endif
+            if (ffp)
+                ffp_gather(ix, gv_vin[nu]);
+            else
+                for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+                    if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
+                        memcpy(gv_vin[nu][a], s_gpu.imm_attr[a], sizeof gv_vin[nu][a]);
+                    else
+                        fetch_attr(&s_gpu.attr[a], ix, gv_vin[nu][a]);
+                }
+            gv_slot[i] = nu;
+            if (ix < 65536) {
+                gv_stamp[ix] = batch_id;
+                gv_where[ix] = nu;
+            }
+            nu++;
         }
-        nu++;
     }
+#if defined(__ORBIS__)
+    const uint32_t *idx_src = gf_raw ? s_gpu.idx : gv_slot;
+#define TRI(x, y, z) (gv_vidx[ni++] = idx_src[x], gv_vidx[ni++] = idx_src[y], gv_vidx[ni++] = idx_src[z])
+#else
 #define TRI(x, y, z) (gv_vidx[ni++] = gv_slot[x], gv_vidx[ni++] = gv_slot[y], gv_vidx[ni++] = gv_slot[z])
+#endif
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
@@ -4667,6 +4676,10 @@ static int raster_batch_program_gpu(void)
     vb.gather = NULL;
     vb.gather_bytes = 0;
     vb.gather_fn = NULL;
+    vb.prog_rev = 0;
+    vb.const_rev = 0;
+    if (!ffp)
+        nv2a_vsh_revisions(&vb.prog_rev, &vb.const_rev);
 #if defined(__ORBIS__)
     if (s_grec) {
         GatherRec *g = s_grec;
@@ -5822,6 +5835,41 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
     s_reg[(method & 0x1FFCu) / 4] = param;
     nv2a_vsh_constant_word(((method - 0x0B80u) >> 2) & 3u, param);
     return 1;
+}
+
+void nv2a_pb_exec_idx16_burst(const uint32_t *src, uint32_t count)
+{
+    uint32_t i, n;
+    if (!s_gpu.prim || !s_exec_inited)
+        return;
+    n = (NV_MAX_INDICES - s_gpu.idx_count) >> 1;
+    if (count > n)
+        count = n;
+    {
+        uint32_t *dst = s_gpu.idx + s_gpu.idx_count;
+        for (i = 0; i < count; i++) {
+            uint32_t w = xbox_le32(&src[i]);
+            dst[i * 2]     = (uint16_t)(w & 0xFFFFu);
+            dst[i * 2 + 1] = (uint16_t)(w >> 16);
+        }
+    }
+    s_gpu.idx_count += count * 2;
+}
+
+void nv2a_pb_exec_idx32_burst(const uint32_t *src, uint32_t count)
+{
+    uint32_t i, n;
+    if (!s_gpu.prim || !s_exec_inited)
+        return;
+    n = NV_MAX_INDICES - s_gpu.idx_count;
+    if (count > n)
+        count = n;
+    {
+        uint32_t *dst = s_gpu.idx + s_gpu.idx_count;
+        for (i = 0; i < count; i++)
+            dst[i] = xbox_le32(&src[i]);
+    }
+    s_gpu.idx_count += count;
 }
 
 /* Finish the GPU back end's queued work and write its surfaces back to

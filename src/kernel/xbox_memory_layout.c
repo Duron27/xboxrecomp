@@ -1995,9 +1995,11 @@ static DWORD WINAPI pfb_ack_thread(LPVOID param)
             {
                 extern uint32_t nv2a_pb_backlog(uint32_t *ring_bytes);
                 extern int xbox_Nv2aGrTrapPending(void);
+                extern volatile int g_xbox_dpc_active;
                 static uint64_t held_since;
                 uint32_t ring = 0, behind = nv2a_pb_backlog(&ring);
-                if (ring && behind > ring / 2 && !xbox_Nv2aGrTrapPending()) {
+                if (ring && behind > ring / 2 && !xbox_Nv2aGrTrapPending()
+                    && !__atomic_load_n(&g_xbox_dpc_active, __ATOMIC_ACQUIRE)) {
                     uint64_t now = xbox_HostNowNs();
                     if (!held_since)
                         held_since = now;

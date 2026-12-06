@@ -3169,6 +3169,8 @@ static void bridge_HalReadSMCTrayState(void)
  *
  * Returns 1 if the routine was found and called.
  */
+volatile int g_xbox_dpc_active;
+
 static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
 {
     uint32_t routine, context;
@@ -3213,7 +3215,7 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
                 stats = e && e[0] == '1';
             }
             if (stats) { t0 = xbox_HostNowNs(); if (xbox_guest_counters) xbox_guest_counters(c0); }
-            { int _irql = xbox_IrqlEnterInterrupt(2); fn(); xbox_IrqlLeaveInterrupt(_irql); }
+            { int _irql = xbox_IrqlEnterInterrupt(2); __atomic_add_fetch(&g_xbox_dpc_active, 1, __ATOMIC_SEQ_CST); fn(); __atomic_sub_fetch(&g_xbox_dpc_active, 1, __ATOMIC_SEQ_CST); xbox_IrqlLeaveInterrupt(_irql); }
             if (stats) {
                 uint64_t t1 = xbox_HostNowNs();
                 int k, q;
@@ -4068,15 +4070,40 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
         extern volatile int g_nv2a_gpu_state;
         g_nv2a_gpu_state = 6;       /* waiting for the title's ISR (restored below) */
     }
-    while (!(answered_seen = nv2a_rd(NV2A_PGRAPH_FIFO) != 0)) {
-        long long el = kernel_clock_ms() - start;
-        if (el > GR_TRAP_TIMEOUT_MS)
-            break;
-        if (el < 2)
-            SwitchToThread();
-        else
-            xbox_HostSleepNs(50000);   /* plain: the timer thread's sleep would swallow the wake this trap just sent it */
+    {
+        unsigned spins = 0;
+        long long el = 0;
+        while (!(answered_seen = nv2a_rd(NV2A_PGRAPH_FIFO) != 0)) {
+            if ((++spins & 255u) == 0) {
+                el = kernel_clock_ms() - start;
+                if (el > GR_TRAP_TIMEOUT_MS)
+                    break;
+            }
+            /* Without PGRAPH page-guard (e.g. PS4), PGRAPH_INTR is not
+             * write-1-to-clear, so the DPC writes FIFO=1 and loops back to
+             * FIFO=0 a few instructions later unless we clear PGRAPH_INTR /
+             * PMC_INTR_0 immediately. Tight-poll while the DPC is active (or
+             * during the first 5 ms) instead of yielding/sleeping and missing
+             * the narrow FIFO=1 window. */
+            if (g_gr_dpc0_ns != 0 || el < 5) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            } else {
+                xbox_HostSleepNs(50000);   /* plain: the timer thread's sleep would swallow the wake this trap just sent it */
+                el = kernel_clock_ms() - start;
+                if (el > GR_TRAP_TIMEOUT_MS)
+                    break;
+            }
+        }
     }
+    pmc_at = nv2a_rd(NV2A_PMC_INTR_0);
+    en_at = nv2a_rd(NV2A_PMC_INTR_EN_0);
+    gi_at = nv2a_rd(NV2A_PGRAPH_INTR);
+    xbox_atomic_and32(xbox_Nv2aRegPtr(NV2A_PGRAPH_INTR), (uint32_t)~NV2A_PGRAPH_INTR_ERROR);
+    xbox_atomic_and32(xbox_Nv2aRegPtr(NV2A_PMC_INTR_0), (uint32_t)~NV2A_PMC_INTR_PGRAPH);
+    /* PGRAPH runs again and the puller drains CACHE1. */
+    xbox_atomic_or32(xbox_Nv2aRegPtr(NV2A_PFIFO_CACHE1_STATUS), (uint32_t)NV2A_PFIFO_CACHE1_EMPTY);
     {
         /* How much of the GPU's time goes to software methods: each waits
          * for the title's ISR and DPC. */
@@ -4132,13 +4159,6 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
         }
     }
     { extern volatile int g_nv2a_gpu_state; g_nv2a_gpu_state = 1; }
-    pmc_at = nv2a_rd(NV2A_PMC_INTR_0);
-    en_at = nv2a_rd(NV2A_PMC_INTR_EN_0);
-    gi_at = nv2a_rd(NV2A_PGRAPH_INTR);
-    xbox_atomic_and32(xbox_Nv2aRegPtr(NV2A_PGRAPH_INTR), (uint32_t)~NV2A_PGRAPH_INTR_ERROR);
-    xbox_atomic_and32(xbox_Nv2aRegPtr(NV2A_PMC_INTR_0), (uint32_t)~NV2A_PMC_INTR_PGRAPH);
-    /* PGRAPH runs again and the puller drains CACHE1. */
-    xbox_atomic_or32(xbox_Nv2aRegPtr(NV2A_PFIFO_CACHE1_STATUS), (uint32_t)NV2A_PFIFO_CACHE1_EMPTY);
     {
         /* What the loop saw: the DPC may already be in its next service
          * pass, which starts by writing the FIFO register to 0. */
