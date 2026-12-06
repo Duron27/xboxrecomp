@@ -638,7 +638,47 @@ static void cs_handoff_wait(XBOX_CS_SLOT* slot, LONG gen)
     }
 }
 
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+/* Guest critical sections this thread holds (recursion counted). A pending
+ * SuspendThread waits until it is zero: on the one-CPU console the suspender
+ * is the running thread, so its target is never caught the instant after it
+ * took a lock, but our host threads run in parallel and the target parked on
+ * return from RtlEnterCriticalSection holding the lock. Crash Nitro Kart:
+ * a new CRI thread parked holding XAPI's thread-notify lock and the next
+ * thread to start blocked on it for good. RECOMP_SUSPEND_CS=0 reverts. */
+static __thread int t_cs_held;
+static int g_cs_suspend_defer = -1;
+
+int xbox_CsHeld(void)
+{
+    if (g_cs_suspend_defer < 0) {
+        const char* e = getenv("RECOMP_SUSPEND_CS");
+        g_cs_suspend_defer = !(e && e[0] == '0');
+    }
+    return g_cs_suspend_defer ? t_cs_held : 0;
+}
+#define CS_HELD_ADD(n) (t_cs_held += (n), t_cs_held < 0 ? (void)(t_cs_held = 0) : (void)0)
+#else
+int xbox_CsHeld(void) { return 0; }
+#define CS_HELD_ADD(n) ((void)0)
+#endif
+
+static void rtl_enter_cs(PRTL_CRITICAL_SECTION CriticalSection);
+static void rtl_leave_cs(PRTL_CRITICAL_SECTION CriticalSection);
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+{
+    rtl_enter_cs(CriticalSection);
+    CS_HELD_ADD(1);
+}
+
+VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+{
+    CS_HELD_ADD(-1);
+    rtl_leave_cs(CriticalSection);
+}
+
+static void rtl_enter_cs(PRTL_CRITICAL_SECTION CriticalSection)
 {
     if (g_cs_single_mode == 2) {           /* guest-struct mode */
         uint8_t* g = (uint8_t*)CriticalSection;
@@ -761,7 +801,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     }
 }
 
-VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+static void rtl_leave_cs(PRTL_CRITICAL_SECTION CriticalSection)
 {
     if (g_cs_single_mode == 2 && cs_guest_is_cs((const uint8_t*)CriticalSection)) {
         uint8_t* g = (uint8_t*)CriticalSection;

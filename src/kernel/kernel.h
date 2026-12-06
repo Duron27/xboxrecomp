@@ -900,6 +900,7 @@ int     xbox_IrqlRaisedCount(void);
 /* This thread is at PASSIVE_LEVEL and not in an ISR: where the Xbox kernel
  * would deliver a suspend APC. */
 int     xbox_IrqlIsPassive(void);
+int     xbox_CsHeld(void);   /* guest critical sections the calling thread holds */
 int     xbox_IrqlEnterInterrupt(int level);     /* around host-run ISRs and DPCs */
 /* The one-CPU DISPATCH gate (kernel_hal.c), on under RECOMP_DISPATCH_GATE=1.
  * Off (the default) the entries below succeed and take nothing. */
