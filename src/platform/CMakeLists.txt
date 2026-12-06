@@ -61,6 +61,20 @@ else()
         # kernel's file layer but is built here: win32_compat.c's
         # ReadFile/GetFileSize/CloseHandle go through it too, and this library
         # cannot call into the kernel's.
-        target_sources(platform PRIVATE ${XBOXRECOMP_SRC_DIR}/kernel/xiso.c)
+        target_sources(platform PRIVATE ${XBOXRECOMP_SRC_DIR}/kernel/xiso.c host_smb.c)
+        # smb:// games read over the network (host_smb.h), for hosts with no
+        # desktop to mount a share (the PS4): libsmb2's install prefix. Unset,
+        # host_smb.c is stubs and shares go through a mount as before.
+        set(XBOXRECOMP_LIBSMB2_DIR "" CACHE PATH "libsmb2 install prefix (include/, lib/libsmb2.a)")
+        if(XBOXRECOMP_LIBSMB2_DIR)
+            target_compile_definitions(platform PRIVATE RECOMP_HAVE_SMB2)
+            target_include_directories(platform PRIVATE ${XBOXRECOMP_LIBSMB2_DIR}/include)
+            target_link_libraries(platform PUBLIC ${XBOXRECOMP_LIBSMB2_DIR}/lib/libsmb2.a)
+            if(PS4)
+                # libsmb2's nonces come from sceRandom, loaded with sceSysmodule;
+                # libc's getaddrinfo asks SceNet for the DNS servers.
+                target_link_libraries(platform PUBLIC SceRandom SceSysmodule SceNet)
+            endif()
+        endif()
     endif()
 endif()

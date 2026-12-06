@@ -37,6 +37,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../platform/orbis_stat_fix.h"
+#include "../platform/host_smb.h"
 
 extern char **environ;
 
@@ -67,6 +68,7 @@ typedef struct {
     char       path[PATH_MAX];
     size_t     plen;
     int        fd;              /* the mount's own descriptor, for directory reads */
+    HsmbFile  *smb;             /* or, for an smb:// image, its network file */
     uint64_t   base;
     uint32_t   root_sector, root_size;
     struct stat st;             /* the image file's, for times */
@@ -82,6 +84,7 @@ static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 /* An fd opened inside an image: where its bytes are and where it is. */
 typedef struct {
     uint8_t  used, isdir;
+    XImage  *im;
     uint64_t start, size, pos;
     struct stat st;
 } XFd;
@@ -90,12 +93,25 @@ static int   s_nfds;
 
 /* ---------------------------------------------------------------- image */
 
-static int find_base(int fd, uint64_t *base)
+/* An image's bytes: from its file, or over the network (host_smb.c). */
+static ssize_t src_pread(int fd, HsmbFile *smb, void *buf, size_t n, uint64_t off)
+{
+    if (smb)
+        return (ssize_t)hsmb_pread(smb, buf, n, off);
+    return pread(fd, buf, n, (off_t)off);
+}
+
+static ssize_t img_pread(XImage *im, void *buf, size_t n, uint64_t off)
+{
+    return src_pread(im->fd, im->smb, buf, n, off);
+}
+
+static int find_base(int fd, HsmbFile *smb, uint64_t *base)
 {
     char m[sizeof XMAGIC - 1];
     size_t i;
     for (i = 0; i < sizeof s_bases / sizeof s_bases[0]; i++)
-        if (pread(fd, m, sizeof m, (off_t)(s_bases[i] + 32 * XSECTOR)) == (ssize_t)sizeof m
+        if (src_pread(fd, smb, m, sizeof m, s_bases[i] + 32 * XSECTOR) == (ssize_t)sizeof m
                 && !memcmp(m, XMAGIC, sizeof m)) {
             *base = s_bases[i];
             return 1;
@@ -108,11 +124,21 @@ int xiso_is_image(const char *path)
     struct stat st;
     uint64_t base;
     int fd, ok;
+    if (hsmb_is_url(path)) {
+        uint64_t sz;
+        int isdir;
+        HsmbFile *f;
+        if (hsmb_stat(path, &sz, &isdir, NULL) != 0 || isdir || !(f = hsmb_open(path)))
+            return 0;
+        ok = find_base(-1, f, &base);
+        hsmb_close(f);
+        return ok;
+    }
     if (!path || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
     if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
         return 0;
-    ok = find_base(fd, &base);
+    ok = find_base(fd, NULL, &base);
     close(fd);
     return ok;
 }
@@ -166,16 +192,33 @@ int xiso_mount(const char *path)
     }
     im = &s_img[s_nimg];
     memset(im, 0, sizeof *im);
-    if ((fd = open(p, O_RDONLY | O_CLOEXEC)) < 0 || fstat(fd, &im->st) != 0) {
+    if (hsmb_is_url(p)) {
+        /* Over the network: no descriptor; the stat is made up. */
+        int64_t mt = 0;
+        fd = -1;
+        if (!(im->smb = hsmb_open(p))) {
+            int e = errno;
+            pthread_mutex_unlock(&s_lock);
+            errno = e;
+            return -1;
+        }
+        hsmb_stat(p, NULL, NULL, &mt);
+        im->st.st_mode = S_IFREG | 0444;
+        im->st.st_size = (off_t)hsmb_size(im->smb);
+        im->st.st_nlink = 1;
+        im->st.st_mtime = im->st.st_ctime = im->st.st_atime = (time_t)mt;
+    } else if ((fd = open(p, O_RDONLY | O_CLOEXEC)) < 0 || fstat(fd, &im->st) != 0) {
         int e = errno;
         if (fd >= 0) close(fd);
         pthread_mutex_unlock(&s_lock);
         errno = e;
         return -1;
     }
-    if (!find_base(fd, &im->base)
-            || pread(fd, desc, sizeof desc, (off_t)(im->base + 32 * XSECTOR)) != (ssize_t)sizeof desc) {
-        close(fd);
+    if (!find_base(fd, im->smb, &im->base)
+            || src_pread(fd, im->smb, desc, sizeof desc, im->base + 32 * XSECTOR) != (ssize_t)sizeof desc) {
+        if (fd >= 0) close(fd);
+        if (im->smb) hsmb_close(im->smb);
+        im->smb = NULL;
         pthread_mutex_unlock(&s_lock);
         errno = EINVAL;
         return -1;
@@ -229,7 +272,7 @@ static XDirBlob *dir_blob(XImage *im, uint32_t sector, uint32_t size)
     if (size) {
         if (!(data = malloc(size)))
             return NULL;
-        if (pread(im->fd, data, size, (off_t)(im->base + (uint64_t)sector * XSECTOR)) != (ssize_t)size) {
+        if (img_pread(im, data, size, im->base + (uint64_t)sector * XSECTOR) != (ssize_t)size) {
             free(data);
             return NULL;
         }
@@ -361,6 +404,22 @@ static XFd *fd_slot(int fd, int grow)
     return &s_fds[fd];
 }
 
+/* A readable local file to hold a descriptor for a file inside an image on
+ * a share: <Xbox root>/System/xiso-standin, made empty once. */
+static int open_standin(void)
+{
+    char p[PATH_MAX];
+    const char *root = getenv("RECOMP_XBOX_ROOT");
+    int fd;
+    snprintf(p, sizeof p, "%s/System/xiso-standin", root && *root ? root : ".");
+    fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && (fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644)) >= 0) {
+        close(fd);
+        fd = open(p, O_RDONLY | O_CLOEXEC);
+    }
+    return fd;
+}
+
 int xf_open(const char *path, int flags, ...)
 {
     XImage *im;
@@ -397,8 +456,9 @@ int xf_open(const char *path, int flags, ...)
         return -1;
     }
     /* A descriptor of its own (the image, again), so the handle layer has a
-     * real fd to keep, close and hand to fstatvfs. */
-    fd = open(im->path, O_RDONLY | O_CLOEXEC);
+     * real fd to keep, close and hand to fstatvfs. An image on a share has
+     * no file here: a stand-in does (reads go to the image, not to it). */
+    fd = im->smb ? open_standin() : open(im->path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         XFd *s = fd_slot(fd, 1);
         if (!s) {
@@ -408,6 +468,7 @@ int xf_open(const char *path, int flags, ...)
             return -1;
         }
         s->used  = 1;
+        s->im    = im;
         s->isdir = (x.attr & XATTR_DIR) != 0;
         s->start = im->base + (uint64_t)x.sector * XSECTOR;
         s->size  = s->isdir ? 0 : x.size;
@@ -465,6 +526,7 @@ off_t xf_lseek(int fd, off_t off, int whence)
 ssize_t xf_read(int fd, void *buf, size_t n)
 {
     XFd *s;
+    XImage *im;
     uint64_t start, size, pos;
     ssize_t got;
     if (!s_nimg)
@@ -480,14 +542,14 @@ ssize_t xf_read(int fd, void *buf, size_t n)
         errno = EISDIR;
         return -1;
     }
-    start = s->start; size = s->size; pos = s->pos;
+    start = s->start; size = s->size; pos = s->pos; im = s->im;
     pthread_mutex_unlock(&s_lock);
 
     if (pos >= size)
         return 0;
     if (n > size - pos)
         n = (size_t)(size - pos);
-    got = pread(fd, buf, n, (off_t)(start + pos));
+    got = im && im->smb ? img_pread(im, buf, n, start + pos) : pread(fd, buf, n, (off_t)(start + pos));
     if (got > 0) {
         pthread_mutex_lock(&s_lock);
         if ((s = fd_slot(fd, 0)) && s->used)
@@ -716,6 +778,13 @@ int xf_resolve_game_path(const char *in, char *out, size_t n)
     if (!in || !out || !n)
         return -1;
     is_url = !strncasecmp(in, "smb://", 6);
+#ifdef RECOMP_HAVE_SMB2
+    /* No desktop to mount the share (the PS4): host_smb.c reads it as is. */
+    if (is_url) {
+        if (snprintf(out, n, "%s", in) >= (int)n) return -1;
+        return 0;
+    }
+#endif
     if (!is_url && !(in[0] == '\\' && in[1] == '\\')) {
         if (snprintf(out, n, "%s", in) >= (int)n) return -1;
         return 0;
