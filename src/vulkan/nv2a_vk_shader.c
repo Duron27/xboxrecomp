@@ -757,7 +757,19 @@ char *nv2a_vk_gen_fragment(const Nv2aVkShaderKey *k)
          * planks over Jiub. w <= 0 is behind the eye: the far plane stands
          * in. Not gl_FragCoord, which the 360's shader compiler (xost)
          * refuses: its pixel parameters hold no depth. */
+    {
+#if defined(__ORBIS__)
+        /* Test switches: 4096 no depth export, 8192 export the rasterised z. */
+        if (k->dbg & 8192)
+            emit(&b, "    gl_FragDepth = gl_FragCoord.z;\n");
+        else if (!(k->dbg & 4096))
+#endif
         emit(&b, "    gl_FragDepth = v_lin.w > 0.0 ? clamp(v_lin.z, 0.0, 1.0) : 1.0;\n");
+    }
+#if defined(__ORBIS__)
+    else if (k->dbg & 16384)   /* test switch: other draws export their z */
+        emit(&b, "    gl_FragDepth = gl_FragCoord.z;\n");
+#endif
 
     if (!k->has_rc) {
         if (k->tex0) {

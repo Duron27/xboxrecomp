@@ -3087,6 +3087,15 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
             ds.depthTestEnable = VK_FALSE;
             ds.depthWriteEnable = VK_FALSE;
         }
+#if defined(__ORBIS__)
+        {   /* Test switches: depth off for W-buffer (1024) or other (2048) draws. */
+            int wb = (int)k->shader < V.nshaders && V.shaders[k->shader].key.wbuffer;
+            if ((k->dbg & (wb ? 1024u : 2048u)) != 0) {
+                ds.depthTestEnable = VK_FALSE;
+                ds.depthWriteEnable = VK_FALSE;
+            }
+        }
+#endif
         memset(&so, 0, sizeof so);
         so.failOp = stencil_op(k->s_fail);
         so.depthFailOp = stencil_op(k->s_zfail);
@@ -3136,6 +3145,17 @@ static float zmax_of(const Nv2aSurface *s)
 {
     return s->zeta_format == 1 ? 65535.0f : 16777215.0f;
 }
+
+#if defined(__ORBIS__)
+/* PS4 depth diagnostics (60-frame stats line): the depth each kind of draw
+ * writes, [0] normal, [1] W-buffer; CPU-transformed draws only. */
+static struct {
+    unsigned n, gpu, write, func[8];
+    float dmin, dmax;
+} s_zst[2];
+static unsigned s_zclr_n;
+static float s_zclr_min = 9, s_zclr_max = -9;
+#endif
 
 static void set_viewport(const Nv2aSurface *ns, const Surf *s)
 {
@@ -3252,6 +3272,14 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
                          | ((flags & 2) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
         ca[n].colorAttachment = 0;
         ca[n].clearValue.depthStencil.depth = z / zmax_of(ns);
+#if defined(__ORBIS__)
+        if (flags & 1) {
+            float d = z / zmax_of(ns);
+            s_zclr_n++;
+            if (d < s_zclr_min) s_zclr_min = d;
+            if (d > s_zclr_max) s_zclr_max = d;
+        }
+#endif
         ca[n].clearValue.depthStencil.stencil = ns->zeta_format == 1 ? 0 : (zstencil & 0xFF);
         n++;
     }
@@ -3671,6 +3699,24 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
             o->fog[0] = 1.0f;
         }
     }
+#if defined(__ORBIS__)
+    if (zi >= 0 && rs->depth_test_enable) {
+        int wb = (int)sk.wbuffer != 0;
+        float zm = 1.0f / zmax_of(ns);
+        s_zst[wb].n++;
+        s_zst[wb].write += rs->depth_write != 0;
+        s_zst[wb].func[rs->depth_func & 7]++;
+        if (vsh)
+            s_zst[wb].gpu++;
+        else
+            for (i = 0; i < b->count; i++) {
+                float d = wb ? gv[i].pos[3] * zm : gv[i].pos[2] * zm;
+                if (s_zst[wb].n == 1 && i == 0) s_zst[wb].dmin = s_zst[wb].dmax = d;
+                if (d < s_zst[wb].dmin) s_zst[wb].dmin = d;
+                if (d > s_zst[wb].dmax) s_zst[wb].dmax = d;
+            }
+    }
+#endif
 
     td_ = vt_now();
     BE_STATE(3);
@@ -3952,6 +3998,20 @@ static void vk_present_sync(void)
                 s_vt[VT_SUBMIT] * 1e3, s_vt[VT_READBACK] * 1e3, s_vt[VT_TEXHASH] * 1e3, s_vt[VT_DECODE] * 1e3,
                 s_vt[VT_REFRESH] * 1e3, s_vt[VT_DISPLAY] * 1e3, s_vt[VT_FLUSHSYNC] * 1e3);
 #if defined(__ORBIS__)
+        {
+            int w;
+            for (w = 0; w < 2; w++) {
+                fprintf(stderr, "[nv2a-vk] depth %s: %u tested draws (%u on GPU, %u write), depth %.6g..%.6g, "
+                        "func never/less/eq/le/gt/ne/ge/always %u/%u/%u/%u/%u/%u/%u/%u\n",
+                        w ? "W-buffer" : "normal", s_zst[w].n, s_zst[w].gpu, s_zst[w].write,
+                        s_zst[w].dmin, s_zst[w].dmax,
+                        s_zst[w].func[0], s_zst[w].func[1], s_zst[w].func[2], s_zst[w].func[3],
+                        s_zst[w].func[4], s_zst[w].func[5], s_zst[w].func[6], s_zst[w].func[7]);
+            }
+            fprintf(stderr, "[nv2a-vk] depth clears %u, value %.6g..%.6g\n", s_zclr_n, s_zclr_min, s_zclr_max);
+            memset(s_zst, 0, sizeof s_zst);
+            s_zclr_n = 0; s_zclr_min = 9; s_zclr_max = -9;
+        }
         if (s_gfetch == 1) {
             fprintf(stderr, "[nv2a-vk] gfetch 60f: hit %u, miss inline %u fmt %u (last t=%u sz=%u) align %u range %u full %u, layouts %u\n",
                     s_gf_hit, s_gf_miss[0], s_gf_miss[1], s_gf_mtype, s_gf_msize,
