@@ -381,6 +381,7 @@ static uint32_t s_nvlayouts;
 static VkBuffer s_gram_buf;
 static VkDeviceMemory s_gram_mem;
 static int s_gfetch = -1;
+static const uint8_t *s_gram_base;            /* the CPU view of s_gram_buf */
 static uint32_t s_gf_hit, s_gf_miss[5], s_gf_mtype, s_gf_msize;
 
 static int gfetch_init(void)
@@ -406,6 +407,7 @@ static int gfetch_init(void)
         extern void *xbox_ps4_gpu_ram_alias(void);
         void *ga = xbox_ps4_gpu_ram_alias();
         imp.pHostPointer = ga ? ga : guest(GF_WINDOW);
+        s_gram_base = (const uint8_t *)imp.pHostPointer;
     }
     ai.pNext = &imp;
     ai.allocationSize = GF_BYTES;
@@ -448,7 +450,8 @@ static uint32_t gfetch_format(uint32_t type, uint32_t size)
  * the CPU gather must take it (inline data, a format the fetch lacks, an
  * array outside guest RAM's window, no room for another layout). */
 static int gfetch_build(const Nv2aGatherRec *g, uint32_t *vlayout, uint32_t *narrays,
-                        uint32_t *cmp_mask, VkDeviceSize offs[16], float konst[16][4])
+                        uint32_t *cmp_mask, VkDeviceSize offs[16], uint32_t strides[16],
+                        float konst[16][4])
 {
     VLayout L;
     uint32_t loc, i, na = 0, cm = 0;
@@ -499,6 +502,7 @@ static int gfetch_build(const Nv2aGatherRec *g, uint32_t *vlayout, uint32_t *nar
             L.aoff[loc] = (uint8_t)(off & 3u);
             if (a->type == 6)
                 cm |= 1u << loc;
+            strides[na] = a->stride;
             offs[na++] = off & ~3u;
         } else if (!a->size && (!g->ffp || loc == 2)) {
             memcpy(konst[loc], g->imm[src], sizeof konst[loc]);   /* the current value */
@@ -1882,9 +1886,34 @@ static int get_surf(const Nv2aSurface *ns)
             continue;
         if (s->w == w && s->bpp == bpp && s->fmt == V.rp_fmt[fi] && s->h >= h) {
             int swz = surf_swizzled(ns, s->w, s->h);
-            if (swz != s->swz && !s->dirty)
-                s->mepoch = V.epoch - 1;       /* layout changed: compare again */
-            s->swz = swz;
+            {   /* RECOMP_VK_SWZ_TRACE: a known surface's layout changing */
+                static int tr = -1;
+                if (tr < 0)
+                    tr = getenv("RECOMP_VK_SWZ_TRACE") != NULL;
+                if (tr && swz != s->swz)
+                    fprintf(stderr, "[nv2a-vk] surface %08X %ux%u layout %s -> %s%s (swizzle bit %u, pitch %u)\n",
+                            s->va, s->w, s->h, s->swz ? "swz" : "linear", swz ? "swz" : "linear",
+                            s->dirty ? " while dirty" : "", (unsigned)ns->swizzled, (unsigned)ns->pitch);
+            }
+            /* Layout changed (swizzled <-> linear at the same address).
+             * Memory holds what each draw wrote, in the layout it was drawn
+             * with: write the pixels back in the old layout, then reload
+             * the image from memory read in the new one. Keeping only the
+             * latest layout wrote everything back in it -- Morrowind draws
+             * its 64x64 save thumbnail switching between the two, ends on
+             * linear, and copies the target raw into a texture it
+             * compresses as swizzled: scrambled blocks. */
+            if (swz != s->swz) {
+                if ((s->dirty || s->stale) && (!sync_mem() || !begin_cmd()))
+                    return -1;
+                s->swz = swz;
+                if (!V.recording && !begin_cmd())
+                    return -1;
+                end_pass();
+                if (surf_upload(s))
+                    s->ver++;
+                return i;
+            }
             surf_refresh(s);
             return i;
         }
@@ -1934,8 +1963,9 @@ static int get_surf(const Nv2aSurface *ns)
     {
         static int n;
         if (n++ < 200)
-            fprintf(stderr, "[nv2a-vk] surface %08X %ux%u bpp %u fmt %u%s\n",
-                    ns->color_va, w, h, bpp, ns->color_format, s->swz ? " swizzled" : "");
+            fprintf(stderr, "[nv2a-vk] surface %08X %ux%u bpp %u fmt %u%s (swizzle bit %u, pitch %u)\n",
+                    ns->color_va, w, h, bpp, ns->color_format, s->swz ? " swizzled" : "",
+                    (unsigned)ns->swizzled, (unsigned)ns->pitch);
     }
     if (!make_image(w * s->sc, h * s->sc, s->fmt, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                     | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
@@ -3370,12 +3400,50 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     int gf = 0;
     uint32_t gf_layout = 0, gf_narrays = 0, gf_cmp_mask = 0;
     VkDeviceSize gf_offs[16];
+    uint32_t gf_strides[16], gf_min = 0, gf_max = 0, gf_snap = 0;
+    VkDeviceSize gf_snap_at = 0;
     float gf_konst[16][4];
     if (vsh && vsh->gather && vsh->nindices > 36
         && gfetch_build((const Nv2aGatherRec *)vsh->gather, &gf_layout, &gf_narrays,
-                        &gf_cmp_mask, gf_offs, gf_konst)) {
+                        &gf_cmp_mask, gf_offs, gf_strides, gf_konst)) {
+        /* Snapshot: the arrays' bytes this batch indexes are copied into the
+         * ring now, as the CPU gather reads them now. Read live by the GPU
+         * later, a title rewriting the arrays each frame (Morrowind's
+         * stencil shadow geometry) was sometimes caught half-written: the
+         * shadows flickered into long streaks. Over 4 MB of span, or with
+         * RECOMP_VK_GF_SNAPSHOT=0, the GPU reads guest RAM as before. */
+        static int snap_on = -1;
+        const Nv2aGatherRec *g = (const Nv2aGatherRec *)vsh->gather;
+        if (snap_on < 0) {
+            const char *e = getenv("RECOMP_VK_GF_SNAPSHOT");
+            snap_on = !(e && e[0] == '0');
+        }
         gf = 1;
         vbytes = 256 + (VkDeviceSize)vsh->nindices * 4 + 16;
+        if (snap_on && s_gram_base) {
+            uint32_t lo = 0xFFFFFFFFu, hi = 0, k3, a3;
+            VkDeviceSize span = 0;
+            for (k3 = 0; k3 < vsh->nindices; k3++) {
+                uint32_t v = g->nu ? g->data[vsh->indices[k3]] : vsh->indices[k3];
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            for (a3 = 0; a3 < gf_narrays; a3++)
+                span += (((VkDeviceSize)(hi - lo + 1) * gf_strides[a3] + 4 + 15) & ~(VkDeviceSize)15);
+            if (lo <= hi && span <= (4u << 20)) {
+                int fits = 1;
+                for (a3 = 0; a3 < gf_narrays; a3++)
+                    if (gf_offs[a3] + (VkDeviceSize)hi * gf_strides[a3] + gf_strides[a3] + 4 > GF_BYTES)
+                        fits = 0;
+                if (fits) {
+                    gf_snap = 1;
+                    gf_min = lo;
+                    gf_max = hi;
+                    gf_snap_at = (vbytes + 15) & ~(VkDeviceSize)15;
+                    vbytes = gf_snap_at + span;
+                }
+            }
+        }
     }
 #endif
     s_dd[0]++;
@@ -3634,6 +3702,19 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
                 for (k2 = 0; k2 < vsh->nindices; k2++)
                     ix[k2] = g->data[vsh->indices[k2]];
             }
+            if (gf_snap) {
+                VkDeviceSize at = gf_snap_at;
+                uint32_t a4;
+                for (k2 = 0; k2 < vsh->nindices; k2++)
+                    ix[k2] -= gf_min;
+                for (a4 = 0; a4 < gf_narrays; a4++) {
+                    size_t n = (size_t)(gf_max - gf_min + 1) * gf_strides[a4] + 4;
+                    memcpy((uint8_t *)gv + at,
+                           s_gram_base + gf_offs[a4] + (VkDeviceSize)gf_min * gf_strides[a4], n);
+                    gf_offs[a4] = voff + at;         /* now an offset in the ring */
+                    at += (n + 15) & ~(size_t)15;
+                }
+            }
             ioff = voff + 256;
         } else
 #endif
@@ -3861,7 +3942,7 @@ have_set:
         VkDeviceSize o2[16];
         uint32_t nb;
         for (nb = 0; nb < gf_narrays; nb++) {
-            bufs[nb] = s_gram_buf;
+            bufs[nb] = gf_snap ? V.vbuf.buf : s_gram_buf;
             o2[nb] = gf_offs[nb];
         }
         if (gf_narrays < 16) {
