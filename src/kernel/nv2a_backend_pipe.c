@@ -27,6 +27,7 @@
  * RECOMP_GPU_PIPELINE: 1 on, 0 off; on by default on the PS4 only.
  */
 #include "nv2a_backend.h"
+#include "platform/host_time.h"   /* xbox_HostThreadPlace */
 
 #include <pthread.h>
 #include <stdint.h>
@@ -34,7 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { OP_CLEAR, OP_DRAW, OP_REPORT_CLEAR, OP_REPORT_GET };
+enum { OP_CLEAR, OP_DRAW, OP_REPORT_CLEAR, OP_REPORT_GET, OP_RELEASE };
 
 typedef struct PipeItem {
     int op;
@@ -91,12 +92,38 @@ static void run_item(PipeItem *it)
     case OP_REPORT_GET:
         s_real->report_get(it->va, it->stamp);
         break;
+    case OP_RELEASE: {
+        /* The semaphore, written when the back end reaches it: what was
+         * queued before it is recorded, as the GPU releases it once the
+         * work ahead of it is done. */
+        extern void nv2a_pb_exec_sem_write(uint32_t va, uint32_t value);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        nv2a_pb_exec_sem_write(it->va, (uint32_t)it->stamp);
+        break;
+    }
     }
 }
+
+#if defined(__ORBIS__)
+__thread int t_nv2a_pipe_worker;
+/* What the back end's thread is doing (sampled by wall clock, native_cpu.c):
+ * 1 gather, 2 textures, 3 descriptors, 4 recording, 5 submit/sync, 6 setup. */
+volatile int g_nv2a_be_state;
+#define PIPE_STATE_SET(v) (g_nv2a_gpu_state = (v))
+#else
+#define PIPE_STATE_SET(v) ((void)0)
+#endif
+extern volatile int g_nv2a_gpu_state;
 
 static void *worker(void *arg)
 {
     (void)arg;
+#if defined(__ORBIS__)
+    t_nv2a_pipe_worker = 1;
+#endif
+#if defined(__ORBIS__)
+    xbox_HostThreadPlace(XBOX_THREAD_RENDER);   /* a core of its own */
+#endif
     pthread_mutex_lock(&s_mu);
     for (;;) {
         PipeItem *it;
@@ -138,8 +165,13 @@ static void *worker(void *arg)
 static void push(PipeItem *it)
 {
     pthread_mutex_lock(&s_mu);
-    while (s_head - s_tail >= PIPE_SLOTS)
-        pthread_cond_wait(&s_room, &s_mu);
+    if (s_head - s_tail >= PIPE_SLOTS) {
+        int st = g_nv2a_gpu_state;
+        PIPE_STATE_SET(4);                    /* pipe full */
+        while (s_head - s_tail >= PIPE_SLOTS)
+            pthread_cond_wait(&s_room, &s_mu);
+        PIPE_STATE_SET(st);
+    }
     s_q[s_head % PIPE_SLOTS] = it;
     s_head++;
     g_nv2a_pipe_depth = s_head - s_tail;
@@ -152,8 +184,13 @@ void nv2a_backend_pipe_drain(void)
     if (!s_started)
         return;
     pthread_mutex_lock(&s_mu);
-    while (s_head != s_tail || s_busy)
-        pthread_cond_wait(&s_room, &s_mu);
+    if (s_head != s_tail || s_busy) {
+        int st = g_nv2a_gpu_state;
+        PIPE_STATE_SET(7);                    /* pipe drain */
+        while (s_head != s_tail || s_busy)
+            pthread_cond_wait(&s_room, &s_mu);
+        PIPE_STATE_SET(st);
+    }
     pthread_mutex_unlock(&s_mu);
 }
 
@@ -179,7 +216,12 @@ static PipeItem *item_new(int op, size_t extra)
             s_wpos += skip;
             break;
         }
-        pthread_cond_wait(&s_room, &s_mu);
+        {
+            int st = g_nv2a_gpu_state;
+            PIPE_STATE_SET(4);                /* pipe full (ring bytes) */
+            pthread_cond_wait(&s_room, &s_mu);
+            PIPE_STATE_SET(st);
+        }
     }
     {
         uint64_t end;
@@ -250,6 +292,7 @@ static void p_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         if (v->constants) need += al16(192 * sizeof v->constants[0]);
         if (v->ffp_f) need += al16(192 * sizeof v->ffp_f[0]);
         if (v->ffp_k) need += al16(136 * sizeof v->ffp_k[0]);
+        if (v->gather) need += al16(v->gather_bytes);
     }
     it = item_new(OP_DRAW, need + 16);
     it->surf = *s;
@@ -271,6 +314,7 @@ static void p_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         cv->constants = (const float (*)[4])arena_copy(&a, v->constants, 192 * sizeof v->constants[0]);
         cv->ffp_f = (const float (*)[4])arena_copy(&a, v->ffp_f, 192 * sizeof v->ffp_f[0]);
         cv->ffp_k = (const uint32_t (*)[4])arena_copy(&a, v->ffp_k, 136 * sizeof v->ffp_k[0]);
+        cv->gather = v->gather ? arena_copy(&a, v->gather, v->gather_bytes) : NULL;
         c->vsh = cv;
     }
     push(it);
@@ -279,6 +323,22 @@ static void p_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 static void p_report_clear(void)
 {
     push(item_new(OP_REPORT_CLEAR, 0));
+}
+
+/* A semaphore release, in order behind the queued work (PS4): the walk goes
+ * on instead of draining the queue at every release, which held the title,
+ * the walk and the back end in lockstep. 0 when the pipeline is not
+ * running: the caller drains and writes it itself. */
+int nv2a_backend_pipe_release(uint32_t va, uint32_t value)
+{
+    PipeItem *it;
+    if (!s_started)
+        return 0;
+    it = item_new(OP_RELEASE, 0);
+    it->va = va;
+    it->stamp = value;
+    push(it);
+    return 1;
 }
 
 static void p_report_get(uint32_t va, uint64_t stamp)

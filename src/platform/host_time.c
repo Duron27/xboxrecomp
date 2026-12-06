@@ -27,6 +27,11 @@
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #endif
+#if defined(__ORBIS__)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#endif
 #endif
 
 uint64_t xbox_HostNowNs(void)
@@ -43,6 +48,24 @@ uint64_t xbox_HostNowNs(void)
     return (uint64_t)(t.QuadPart / freq.QuadPart) * 1000000000ull
            + (uint64_t)(t.QuadPart % freq.QuadPart) * 1000000000ull
              / (uint64_t)freq.QuadPart;
+#elif defined(__ORBIS__)
+    /* clock_gettime is a system call on the PS4, and the GPU executor and
+     * back end read this clock around every draw: 16% of the walker's
+     * time. The Jaguar's TSC is invariant; libkernel gives its rate. */
+    extern uint64_t sceKernelGetTscFrequency(void);
+    static uint64_t mult;               /* ns per tick, 32.32 fixed point */
+    uint32_t lo, hi;
+    if (!mult) {
+        uint64_t f = sceKernelGetTscFrequency();
+        mult = f ? (uint64_t)(((unsigned __int128)1000000000u << 32) / f) : 0;
+        if (!mult) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        }
+    }
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)(((unsigned __int128)(((uint64_t)hi << 32) | lo) * mult) >> 32);
 #else
     struct timespec ts;
 
@@ -200,8 +223,48 @@ void xbox_HostTimerWake(void)
 }
 #endif
 
+#if defined(__ORBIS__)
+/* libkernel; declared here rather than through <orbis/libkernel.h>, whose
+ * other declarations clash with the compat layer's. */
+extern void *scePthreadSelf(void);
+extern int32_t scePthreadGetprio(void *thread, int32_t *prio);
+extern int32_t scePthreadSetprio(void *thread, int32_t prio);
+#endif
+
+/* PS4: raise the calling thread above the guest and the GPU's busy
+ * threads (all at the default FIFO 700): for threads that wake briefly and
+ * that someone spins on -- the timer (ISRs, DPCs, vblanks) and the vblank
+ * ack, whose late runs held XDK D3D's DPC in its PMC_INTR_0 loop for up to
+ * 380 ms. Elsewhere nothing. */
+void xbox_HostThreadUrgent(const char *name)
+{
+#if defined(__ORBIS__)
+    const char *e = getenv("RECOMP_PS4_TIMER_PRIO");
+    int32_t want = e && *e ? (int32_t)atoi(e) : 300, was = -1, now = -1;
+    void *self = scePthreadSelf();
+    int r;
+    scePthreadGetprio(self, &was);
+    r = scePthreadSetprio(self, want);
+    scePthreadGetprio(self, &now);
+    {
+        /* A core of its own each: the timer thread runs the XDK DPC, which
+         * spins on PMC_INTR_0 until the vblank-ack thread clears it; on one
+         * core at one FIFO priority the ack never ran under the spin. */
+        extern int32_t scePthreadSetaffinity(void *thread, uint64_t mask);
+        int core = name && !strcmp(name, "timer") ? 5
+                 : name && !strcmp(name, "pfb-ack") ? 3 : 4;
+        int ra = scePthreadSetaffinity(self, 1ull << core);
+        fprintf(stderr, "[KERNEL] %s thread priority %d -> %d (result 0x%08X), core %d (0x%08X)\n",
+                name ? name : "?", (int)was, (int)now, (unsigned)r, core, (unsigned)ra);
+    }
+#else
+    (void)name;
+#endif
+}
+
 void xbox_HostTimerThreadInit(void)
 {
+    xbox_HostThreadUrgent("timer");
 #ifdef __APPLE__
     /* A 60 Hz period. The computation budget is generous because the timer
      * thread runs guest ISRs and DPCs between sleeps, and it is preemptible.
@@ -287,6 +350,37 @@ void xbox_HostThreadPlace(int role)
     }
     if (on && role >= 0 && role < 4)
         xsdk_thread_move(hw[role]);
+#elif defined(__ORBIS__)
+    /* RECOMP_GUEST_CPUS puts the title's threads on one core (the PS4 has
+     * cores 0-5); every other thread -- the GPU walker above all, which
+     * polls in 50 us sleeps while a software method waits -- is kept off
+     * it. Sharing it at the same FIFO priority, the walker woke a time
+     * slice late after each sleep: ~11 ms a trap, a second in ten. */
+    if (role != XBOX_THREAD_GUEST) {
+        extern void *scePthreadSelf(void);
+        extern int32_t scePthreadSetaffinity(void *thread, uint64_t mask);
+        const char *m = getenv("RECOMP_GUEST_CPUS");
+        int core = -1;
+        if (m && !strcmp(m, "one"))
+            core = 0;
+        else if (m && *m >= '0' && *m <= '5' && !m[1])
+            core = *m - '0';
+        /* Not core 3 either: the PFB-flush ack polls there without
+         * sleeping while kickoffs come (xbox_HostThreadUrgent). */
+        extern int32_t scePthreadSetprio(void *thread, int32_t prio);
+        if (role == XBOX_THREAD_GPU && core != 1) {
+            /* The walker and the render back end hand work to each other;
+             * at one FIFO priority on a shared core they ran by turns, the
+             * process at ~1.1 cores. A core each. (Raising them to 500 as
+             * well made software-method waits 45% of the walker.) */
+            scePthreadSetaffinity(scePthreadSelf(), 1u << 1);
+        } else if (role == XBOX_THREAD_RENDER && core != 2) {
+            scePthreadSetaffinity(scePthreadSelf(), 1u << 2);
+        }
+        else if (core >= 0)
+            scePthreadSetaffinity(scePthreadSelf(),
+                                  0x3Fu & ~(1u << core) & ~(1u << 3) & ~(1u << 1) & ~(1u << 2));
+    }
 #else
     (void)role;
 #endif

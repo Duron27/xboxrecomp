@@ -50,6 +50,8 @@ void xbox_HostTimerThreadInit(void);
  * threads use xbox_HostSleepNs. */
 void xbox_HostTimerSleepNs(uint64_t ns);
 void xbox_HostTimerWake(void);
+/* PS4: raise the calling thread above the guest's (see host_time.c). */
+void xbox_HostThreadUrgent(const char *name);
 
 /* Where the calling thread runs, on a host that leaves that to the program.
  * The Xbox 360 (xsdk) starts every thread on its creator's hardware thread,
@@ -61,7 +63,8 @@ enum {
     XBOX_THREAD_GUEST,      /* the title's threads: core 0 alone */
     XBOX_THREAD_GPU,        /* the pushbuffer walker and presenter: core 1 */
     XBOX_THREAD_AUDIO,      /* core 2 */
-    XBOX_THREAD_SERVICE     /* everything else: pollers, timers */
+    XBOX_THREAD_SERVICE,    /* everything else: pollers, timers */
+    XBOX_THREAD_RENDER      /* the render back end's thread (PS4: its own core) */
 };
 void xbox_HostThreadPlace(int role);
 

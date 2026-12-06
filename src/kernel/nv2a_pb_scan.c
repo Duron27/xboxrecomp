@@ -233,6 +233,7 @@ static void pb_flow(uint32_t at, uint32_t w, uint32_t to)
     s_flow_n++;
 }
 
+static void pb_dump_releases(void);
 static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
 {
     static unsigned total;
@@ -248,6 +249,22 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
                 fprintf(stderr, "  [PB]   earlier header 0x%08X at 0x%08X\n",
                         s_hist[i].w, s_hist[i].at);
             }
+        if (total <= 3) {
+            /* The ring as it is now around the word, the PUT this walk set
+             * out for and the PUT now: stale words here with a JUMP or new
+             * commands written since say the title overwrote them unread. */
+            extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
+            uint32_t a0 = (at - 0x60u) & ~3u, a;
+            fprintf(stderr, "  [PB]   walk PUT 0x%08X, PUT now 0x%08X, GET reg 0x%08X\n",
+                    put, xbox_le32((const void *)xbox_Nv2aRegPtr(0x800040u)),
+                    xbox_le32((const void *)xbox_Nv2aRegPtr(0x800044u)));
+            for (a = a0; a < at + 0x30u; a += 0x10u)
+                fprintf(stderr, "  [PB]   %08X: %08X %08X %08X %08X\n", a,
+                        xbox_rd32(0x80000000u | a), xbox_rd32(0x80000000u | (a + 4)),
+                        xbox_rd32(0x80000000u | (a + 8)), xbox_rd32(0x80000000u | (a + 12)));
+            if (total == 1)
+                pb_dump_releases();
+        }
         if (total <= 4)
             for (k = 0; k < PB_HIST && k < s_flow_n; k++) {
                 unsigned i = (s_flow_n - 1 - k) % PB_HIST;
@@ -258,6 +275,78 @@ static int pb_bad_target(uint32_t w, uint32_t at, uint32_t target, uint32_t put)
     return 1;
 }
 static uint32_t s_get = 0xFFFFFFFFu, s_ret;
+
+/* How far the walk is behind the title, in bytes of its ring: PUT minus
+ * where the walk is, through the ring's wrap (learned from the last JUMP
+ * the walk took backwards). 0 when unknown. */
+static volatile uint32_t s_wrap_from, s_wrap_to;
+uint32_t nv2a_pb_backlog(uint32_t *ring_bytes)
+{
+    extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
+    uint32_t put = xbox_le32((const void *)xbox_Nv2aRegPtr(0x800040u)) & PB_PHYS_MASK;
+    uint32_t get = s_get, from = s_wrap_from, to = s_wrap_to;
+    if (ring_bytes)
+        *ring_bytes = from > to ? from - to : 0;
+    if (get == 0xFFFFFFFFu || from <= to)
+        return 0;
+    if (put >= get)
+        return put - get;
+    if (get > from || put < to)
+        return 0;
+    return (from - get) + (put - to);
+}
+
+/* The last semaphore releases the walk made: where it was, what it wrote. */
+static struct { uint32_t at, va, value; } s_rel[16];
+static unsigned s_rel_n;
+void nv2a_pb_note_release(uint32_t va, uint32_t value)
+{
+    s_rel[s_rel_n % 16].at = s_get;
+    s_rel[s_rel_n % 16].va = va;
+    s_rel[s_rel_n % 16].value = value;
+    s_rel_n++;
+}
+static void pb_dump_releases(void)
+{
+    unsigned k;
+    extern uint32_t xbox_rd32(uint32_t va);
+    for (k = 0; k < 16 && k < s_rel_n; k++) {
+        unsigned i = (s_rel_n - 1 - k) % 16;
+        fprintf(stderr, "  [PB]   release %u: walk 0x%08X wrote 0x%08X to 0x%08X (now 0x%08X)\n",
+                k, s_rel[i].at, s_rel[i].value, s_rel[i].va, xbox_rd32(s_rel[i].va));
+    }
+
+}
+
+/* For the executor: where the walk is and what it last read, with the ring
+ * around it, when a command makes no sense (a software method D3D never
+ * sends). Shows whether the walk is out of step with the stream. */
+void nv2a_pb_dump_here(const char *why, uint32_t a, uint32_t b)
+{
+    static unsigned n;
+    unsigned k;
+    uint32_t at = s_get, a0, x;
+    extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
+    if (++n > 3)
+        return;
+    fprintf(stderr, "  [PB] %s (0x%08X 0x%08X) with the walk at 0x%08X, PUT 0x%08X, GET reg 0x%08X\n",
+            why, a, b, at, xbox_le32((const void *)xbox_Nv2aRegPtr(0x800040u)),
+            xbox_le32((const void *)xbox_Nv2aRegPtr(0x800044u)));
+    for (k = 0; k < PB_HIST && k < s_hist_n; k++) {
+        unsigned i = (s_hist_n - 1 - k) % PB_HIST;
+        fprintf(stderr, "  [PB]   earlier header 0x%08X at 0x%08X\n", s_hist[i].w, s_hist[i].at);
+    }
+    for (k = 0; k < PB_HIST && k < s_flow_n; k++) {
+        unsigned i = (s_flow_n - 1 - k) % PB_HIST;
+        fprintf(stderr, "  [PB]   earlier flow 0x%08X at 0x%08X -> 0x%08X\n",
+                s_flow[i].w, s_flow[i].at, s_flow[i].to);
+    }
+    a0 = (at - 0x80u) & ~3u;
+    for (x = a0; x < at + 0x20u; x += 0x10u)
+        fprintf(stderr, "  [PB]   %08X: %08X %08X %08X %08X\n", x,
+                xbox_rd32(0x80000000u | x), xbox_rd32(0x80000000u | (x + 4)),
+                xbox_rd32(0x80000000u | (x + 8)), xbox_rd32(0x80000000u | (x + 12)));
+}
 static int      s_in_call;
 
 /* A method whose parameters the walk has not all reached: the header said
@@ -309,6 +398,9 @@ void nv2a_pb_resync(uint32_t get_phys)
 
 /* Feed the parameters of the method in progress to the survey and the
  * executor, up to PUT. */
+/* The walk's GET register while it runs (NULL: not executing). */
+static volatile uint32_t *s_walk_get_reg;
+
 static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 {
     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
@@ -325,6 +417,18 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
         s_pend_i++;
         s_pend_left--;
         (*words)++;
+#if defined(__ORBIS__)
+        /* GET moves word by word through a method's parameters, as the
+         * NV2A's fetch pointer does. Held at the header, it told XDK D3D
+         * the GPU had not reached words it had already read: D3D rewrote
+         * them (a fence patch turned an 8-index array header into an empty
+         * one with commands after it) and the walk, already past the old
+         * header, read the new commands as indices and lost the stream. */
+        if (s_walk_get_reg) {
+            xbox_st_le32((void *)s_walk_get_reg, s_get);
+            s_pub = s_get;
+        }
+#endif
     }
 }
 
@@ -353,12 +457,29 @@ static void pb_scan(uint32_t put_phys)
     }
     if (s_exec_enabled)
         get_reg = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
+    s_walk_get_reg = get_reg;
 
     pb_consume(mem, put, &words);             /* the method PUT stalled inside */
 
     while (s_get != put) {
         uint32_t at, target;
         uint32_t w;
+#if defined(__ORBIS__)
+        /* PUT as it is now, every command, as the DMA engine compares it:
+         * a walk bound for the PUT it set out with ran past where XDK D3D
+         * had moved PUT to and read memory it had not written yet. */
+        static int put_each = -1;
+        if (put_each < 0) {
+            const char *e = getenv("RECOMP_PB_PUT_EACH");   /* opt-in: a menu desync with it */
+            put_each = e && e[0] == '1';
+        }
+        if (get_reg && put_each) {
+            s_walk_put_raw = xbox_le32((const void *)xbox_Nv2aRegPtr(NV2A_USER_DMA_PUT));
+            put = s_walk_put_raw & PB_PHYS_MASK;
+            if (s_get == put)
+                break;
+        }
+#endif
 
         if (get_reg) {
             uint32_t g = xbox_le32((const void *)get_reg);
@@ -411,6 +532,10 @@ static void pb_scan(uint32_t put_phys)
         if ((w & 3u) == 1u) {                            /* jump */
             target = w & 0xFFFFFFFCu;
             if (pb_bad_target(w, at, target, put)) { s_get = put, s_pend_left = 0; break; }
+            if (target < at) {                           /* the ring's wrap */
+                s_wrap_from = at;
+                s_wrap_to = target;
+            }
             pb_flow(at, w, target);
             s_get = target;
             jumps++;

@@ -104,6 +104,7 @@ typedef struct {
      * loaded where a render target once was) makes the image stale. */
     uint64_t mhash;
     uint32_t mepoch;
+    uint32_t mframe;     /* PS4: frame of the last refresh check, +1 */
     /* At a render scale above 1 (RECOMP_VK_SCALE): `img` is w*scale by
      * h*scale, and `down` a chain halving it, mip level i at
      * w*scale >> (i+1); its last level is w by h, the size guest memory
@@ -124,14 +125,30 @@ static uint64_t hash_bytes(const uint8_t *p, size_t n);
 /* RECOMP_VK_STATS: where the back end's time goes, printed with its line */
 enum { VT_SUBMIT, VT_READBACK, VT_TEXHASH, VT_DECODE, VT_REFRESH, VT_DISPLAY, VT_FLUSHSYNC, VT_N };
 static double s_vt[VT_N];
+#if defined(__ORBIS__)
+uint64_t xbox_HostNowNs(void);
+#endif
 static double vt_now(void)
 {
+#if defined(__ORBIS__)
+    return (double)xbox_HostNowNs() * 1e-9;   /* TSC: no system call */
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
+/* The state is the walker's (the wall split in the sampling profile): the
+ * pipe's worker thread leaves it alone, or its time reads as the walker's. */
+#if defined(__ORBIS__)
+extern __thread int t_nv2a_pipe_worker;
+#define VT0K(k) double vt0_ = vt_now(); int vst_ = g_nv2a_gpu_state; \
+    if (!t_nv2a_pipe_worker) g_nv2a_gpu_state = 10 + (k)
+#define VT_ADD(k) (s_vt[k] += vt_now() - vt0_, \
+    (void)(t_nv2a_pipe_worker ? 0 : (g_nv2a_gpu_state = vst_)))
+#else
 #define VT0K(k) double vt0_ = vt_now(); int vst_ = g_nv2a_gpu_state; g_nv2a_gpu_state = 10 + (k)
 #define VT_ADD(k) (s_vt[k] += vt_now() - vt0_, g_nv2a_gpu_state = vst_)
+#endif
 static int ensure_down(Surf *s);
 static void surf_reduce(Surf *s);
 
@@ -380,6 +397,15 @@ static uint8_t *ring_take(Ring *r, VkDeviceSize bytes, VkDeviceSize align,
 
 /* ---- commands and the sync -------------------------------------------- */
 
+#if defined(__ORBIS__)
+/* Bumped wherever bound state may be lost: a new command buffer, a new
+ * render pass, an attachment clear (the PS4 driver's clears draw, and leave
+ * the next pipeline bind to restore its state). */
+static uint32_t s_bind_gen = 1;
+#define BIND_GEN_BUMP() (s_bind_gen++)
+#else
+#define BIND_GEN_BUMP() ((void)0)
+#endif
 static int begin_cmd(void)
 {
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -391,6 +417,7 @@ static int begin_cmd(void)
     V.cmd = V.cmds[V.cur];
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_OK(vkBeginCommandBuffer(V.cmd, &bi));
+    BIND_GEN_BUMP();
     V.recording = 1;
     if (V.q_reset && V.qpool) {
         vkCmdResetQueryPool(V.cmd, V.qpool, 0, QUERY_POOL_SIZE);
@@ -481,6 +508,12 @@ static void vk_report_clear(void)
     V.q_carry = 0;
 }
 
+#if defined(__ORBIS__)
+extern volatile int g_nv2a_be_state;
+#define BE_STATE(x) (g_nv2a_be_state = (x))
+#else
+#define BE_STATE(x) ((void)0)
+#endif
 static int kick(void);
 static int sync(void);
 
@@ -597,6 +630,7 @@ static int sync_mem(void)
 
 static int sync(void)
 {
+    BE_STATE(5);
     Readback rb[MAX_SURFS];
     int nrb = 0, i;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -1359,6 +1393,10 @@ static int surf_upload(Surf *s)
  * draw on top of it nor a texture read of it sees the old picture, and the
  * next write-back does not put the old picture over the CPU's. Checked
  * once per sync epoch. RECOMP_VK_SURF_REFRESH=0 turns it off. */
+#if defined(__ORBIS__)
+/* Frames shown (vk_flip): the PS4 checks surfaces once per frame. */
+static uint32_t s_vk_frames;
+#endif
 static void surf_refresh(Surf *s)
 {
     static int on = -1;
@@ -1368,9 +1406,19 @@ static void surf_refresh(Surf *s)
         const char *e = getenv("RECOMP_VK_SURF_REFRESH");
         on = !(e && strcmp(e, "0") == 0);
     }
+#if defined(__ORBIS__)
+    /* Once per frame, not per sync epoch: an epoch ends at every fence
+     * release, many a frame, and hashing each surface (1.2 MB for a 640x480
+     * back buffer) that often was 31% of the GPU thread. A CPU write into a
+     * render target is still seen by the next frame. */
+    if (!on || s->dirty || s->mframe == s_vk_frames + 1)
+        return;
+    s->mframe = s_vk_frames + 1;
+#else
     if (!on || s->dirty || s->mepoch == V.epoch)
         return;
     s->mepoch = V.epoch;
+#endif
     {
         VT0K(VT_REFRESH);
         h = hash_bytes(guest(s->va), (size_t)s->pitch * s->h);
@@ -1619,6 +1667,7 @@ static int begin_pass(int si, int zi, VkRenderPass *rp_out)
     bi.renderArea.extent.width = s->w * s->sc;
     bi.renderArea.extent.height = s->h * s->sc;
     vkCmdBeginRenderPass(V.cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    BIND_GEN_BUMP();
     V.active_fb = i;
     return 1;
 }
@@ -2700,6 +2749,7 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
     cr.baseArrayLayer = 0;
     cr.layerCount = 1;
     vkCmdClearAttachments(V.cmd, n, ca, 1, &cr);
+    BIND_GEN_BUMP();
 }
 
 /* RECOMP_VK_DRAWDIAG: what became of the draws, every 120 flips. */
@@ -2723,8 +2773,22 @@ static void drawdiag(void)
     memset(s_dd, 0, sizeof s_dd);
 }
 
+/* RECOMP_VK_STATS: where a draw's time goes on this thread (seconds). */
+static double s_dt_total, s_dt_desc, s_dt_pipe, s_dt_kick;
+static unsigned long long s_dt_n;
+static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b);
 static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
 {
+    double t = vt_now();
+    BE_STATE(6);
+    vk_draw_body(ns, b);
+    BE_STATE(0);
+    s_dt_total += vt_now() - t;
+    s_dt_n++;
+}
+static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
+{
+    double td_;
     const Nv2aRenderState *rs = b->state;
     const Nv2aTexture *tex[4] = { NULL, NULL, NULL, NULL };
     VkImageView views[4], cviews[4];
@@ -2774,6 +2838,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     } else {
         tex[0] = b->texture;
     }
+    BE_STATE(2);
     for (st = 0; st < 4; st++) {
         views[st] = tex[st] ? get_tex(tex[st]) : V.white_view;
         cviews[st] = V.white_cube;
@@ -2889,6 +2954,7 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
         }
     }
 
+    BE_STATE(6);
     /* The vertex program's block (binding 9): program, c[], aa and fog.
      * Uploaded again only when it changed this epoch -- titles draw many
      * batches with the same program and constants. */
@@ -2952,7 +3018,13 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     }
     memcpy(um, &un, sizeof un);
     if (vsh) {
-        memcpy(gv, vsh->inputs, (size_t)vsh->ninputs * 256);
+        if (vsh->gather_fn) {
+            BE_STATE(1);
+            vsh->gather_fn(vsh->gather, (float (*)[16][4])(void *)gv);
+            BE_STATE(6);
+        }
+        else
+            memcpy(gv, vsh->inputs, (size_t)vsh->ninputs * 256);
         ioff = voff + (VkDeviceSize)vsh->ninputs * 256;
         memcpy((uint8_t *)gv + (size_t)vsh->ninputs * 256, vsh->indices,
                (size_t)vsh->nindices * 4);
@@ -2993,6 +3065,24 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
         }
     }
 
+    td_ = vt_now();
+    BE_STATE(3);
+#if defined(__ORBIS__)
+    /* The same textures, samplers and block sizes as the last draw this
+     * epoch (the pool resets at a sync): its set, with new dynamic offsets. */
+    static VkDescriptorSet ds_last;
+    static VkImageView ds_views[4], ds_cviews[4];
+    static VkSampler ds_samps[4];
+    static VkDeviceSize ds_vsz;
+    static uint32_t ds_epoch;
+    if (ds_last && ds_epoch == V.epoch && ds_vsz == (VkDeviceSize)vsz
+        && !memcmp(ds_views, views, sizeof ds_views)
+        && !memcmp(ds_cviews, cviews, sizeof ds_cviews)
+        && !memcmp(ds_samps, samps, sizeof ds_samps)) {
+        set = ds_last;
+        goto have_set;
+    }
+#endif
     dai.descriptorPool = V.dpool;
     dai.descriptorSetCount = 1;
     dai.pSetLayouts = &V.dsl;
@@ -3034,13 +3124,38 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     w[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     w[3].pBufferInfo = &bi9;
     vkUpdateDescriptorSets(V.dev, 4, w, 0, NULL);
+#if defined(__ORBIS__)
+    ds_last = set;
+    ds_epoch = V.epoch;
+    ds_vsz = (VkDeviceSize)vsz;
+    memcpy(ds_views, views, sizeof ds_views);
+    memcpy(ds_cviews, cviews, sizeof ds_cviews);
+    memcpy(ds_samps, samps, sizeof ds_samps);
+have_set:
+#endif
+    s_dt_desc += vt_now() - td_;
+    td_ = vt_now();
+    BE_STATE(4);
 
     if (!begin_pass(si, zi, &rp))
         return;
     pipe = get_pipe(&pk, rp, zi >= 0);
+    s_dt_pipe += vt_now() - td_;
     if (!pipe)
         return;
+#if defined(__ORBIS__)
+    {   /* Rebinding the bound pipeline re-emits all its state on the PS4 */
+        static VkPipeline bound;
+        static uint32_t bound_gen;
+        if (pipe != bound || bound_gen != s_bind_gen) {
+            vkCmdBindPipeline(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            bound = pipe;
+            bound_gen = s_bind_gen;
+        }
+    }
+#else
     vkCmdBindPipeline(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+#endif
     set_viewport(ns, &V.surfs[si]);
     blend[0] = (float)((rs->blend_color >> 16) & 0xFF) / 255.0f;
     blend[1] = (float)((rs->blend_color >> 8) & 0xFF) / 255.0f;
@@ -3097,8 +3212,12 @@ static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
     }
     V.draws++;
     V.tris += b->count / 3;
-    if (++V.seg_draws >= SEGMENT_DRAWS)
+    if (++V.seg_draws >= SEGMENT_DRAWS) {
+        td_ = vt_now();
+        BE_STATE(5);
         kick();
+        s_dt_kick += vt_now() - td_;
+    }
 }
 
 static double now_s(void)
@@ -3173,6 +3292,10 @@ static void vk_present_sync(void)
                 frames, 60.0 / (t - t0), (unsigned long long)V.draws, (unsigned long long)V.tris,
                 (unsigned long long)V.syncs, (unsigned long long)V.tex_uploads,
                 (unsigned long long)V.surf_copies, (unsigned long long)(V.readback_bytes >> 20), V.nshaders, V.npipes);
+        fprintf(stderr, "[nv2a-vk] draws in 60 frames: %llu, %.0f ms recording (%.1f us each): descriptors %.0f, pass+pipeline %.0f, kicks %.0f\n",
+                s_dt_n, s_dt_total * 1e3, s_dt_n ? s_dt_total * 1e6 / s_dt_n : 0.0,
+                s_dt_desc * 1e3, s_dt_pipe * 1e3, s_dt_kick * 1e3);
+        s_dt_total = s_dt_desc = s_dt_pipe = s_dt_kick = 0; s_dt_n = 0;
         fprintf(stderr, "[nv2a-vk] ms in 60 frames: submit+wait %.0f, readback copy %.0f, texture hash %.0f, "
                 "texture decode+stage %.0f, surface hash %.0f, display %.0f, syncs for texture reads %.0f\n",
                 s_vt[VT_SUBMIT] * 1e3, s_vt[VT_READBACK] * 1e3, s_vt[VT_TEXHASH] * 1e3, s_vt[VT_DECODE] * 1e3,
@@ -3230,6 +3353,9 @@ static void surf_stats(void)
 
 static void vk_flip(void)
 {
+#if defined(__ORBIS__)
+    s_vk_frames++;
+#endif
     surf_stats();
     dbg_poll();
     drawdiag();
@@ -3789,6 +3915,9 @@ void nv2a_vk_display_stop(void)
 }
 #endif
 
+#if defined(__ORBIS__)
+static int s_disp_inflight;
+#endif
 static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp)
 {
     uint32_t idx, i;
@@ -3809,6 +3938,15 @@ static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint
         return 0;
     if (!D.ready && !disp_init())
         return 0;
+#if defined(__ORBIS__)
+    /* The last frame's display work, waited for here, before its upload
+     * buffer and command buffer are reused, rather than right after its
+     * present (and before disp_source may remake them): the walker runs on while the GPU shows it (15% of its time). */
+    if (s_disp_inflight) {
+        vkWaitForFences(V.dev, 1, &D.fence, VK_TRUE, UINT64_MAX);
+        s_disp_inflight = 0;
+    }
+#endif
     if (!disp_source(w, h))
         return 0;
     if (vkAcquireNextImageKHR(V.dev, D.swap, UINT64_MAX, D.acq, VK_NULL_HANDLE, &idx) != VK_SUCCESS)
@@ -3937,7 +4075,11 @@ static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint
     pi.pImageIndices = &idx;
     vkQueuePresentKHR(V.queue, &pi);
     /* The upload buffer and command buffer are reused next frame. */
+#if defined(__ORBIS__)
+    s_disp_inflight = 1;
+#else
     vkWaitForFences(V.dev, 1, &D.fence, VK_TRUE, UINT64_MAX);
+#endif
     {
         static uint32_t shown;
         if (!shown++)

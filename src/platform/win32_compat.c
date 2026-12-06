@@ -1144,6 +1144,12 @@ static DWORD_PTR process_mask_capture(void)
                     mask |= (DWORD_PTR)1 << i;
     }
 #endif
+#if defined(__ORBIS__)
+    /* musl counts CPUs through Linux's sched_getaffinity, which the PS4's
+     * kernel lacks (it reports one): a title has cores 0-5. */
+    if (!mask)
+        mask = 0x3F;
+#endif
     if (!mask) {
         long n = sysconf(_SC_NPROCESSORS_ONLN);
         if (n < 1) n = 1;
@@ -1496,6 +1502,35 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
         if (pthread_setaffinity_np(th, sizeof set, &set) != 0)
             return 0;
         return prev ? prev : mask;
+    }
+#elif defined(__ORBIS__)
+    /* The calling thread only (all xbox_GuestThreadPin asks for). Pinned
+     * guest threads share one core, and PS4 threads run FIFO by default,
+     * where one spinning (D3D waiting on the GPU) never yields the core to
+     * the others: they go round-robin, the time slicing Linux gives them. */
+    {
+        extern void *scePthreadSelf(void);
+        extern int32_t scePthreadSetaffinity(void *thread, uint64_t mask);
+        extern int32_t scePthreadGetprio(void *thread, int32_t *prio);
+        extern int32_t scePthreadSetschedparam(void *thread, int32_t policy,
+                                               const struct sched_param *param);
+        struct sched_param sp;
+        int32_t prio = 700, r;
+        void *self = scePthreadSelf();
+        if (o && o != t_self_obj)
+            return 0;
+        r = scePthreadSetaffinity(self, (uint64_t)mask);
+        scePthreadGetprio(self, &prio);
+        memset(&sp, 0, sizeof sp);
+        sp.sched_priority = prio;
+        {
+            int32_t r2 = scePthreadSetschedparam(self, 3 /* SCHED_RR */, &sp);
+            static int shown;
+            if (!shown++)
+                fprintf(stderr, "  [KERNEL] PS4 affinity %#lx: 0x%08X, round-robin at %d: 0x%08X\n",
+                        (unsigned long)mask, (unsigned)r, (int)prio, (unsigned)r2);
+        }
+        return r == 0 ? process_mask_capture() : 0;
     }
 #else
     /* No thread affinity on this host: macOS has only affinity tags, a
@@ -1951,6 +1986,9 @@ VOID GetLocalTime(LPSYSTEMTIME st)
 
 ULONGLONG GetTickCount64(void)
 {
+#if defined(__ORBIS__)
+    return xbox_HostNowNs() / 1000000ULL;   /* TSC: no system call */
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (ULONGLONG)ts.tv_sec * 1000ULL + (ULONGLONG)ts.tv_nsec / 1000000ULL;
@@ -1960,6 +1998,10 @@ DWORD GetTickCount(void) { return (DWORD)GetTickCount64(); }
 
 BOOL QueryPerformanceCounter(PLARGE_INTEGER count)
 {
+#if defined(__ORBIS__)
+    count->QuadPart = (LONGLONG)xbox_HostNowNs();   /* TSC: no system call */
+    return TRUE;
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     count->QuadPart = (LONGLONG)ts.tv_sec * 1000000000LL + ts.tv_nsec;

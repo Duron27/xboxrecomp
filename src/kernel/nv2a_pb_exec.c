@@ -707,6 +707,14 @@ static uint32_t surface_bpp(void);
 
 static void note_drawn(void)
 {
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
+    /* Scanout is linear only: a swizzled render target is never the frame.
+     * GTA San Andreas draws a 1024x512 swizzled target each frame; bigger
+     * than its 640x480 back buffer, it won the largest-area rule below and
+     * the window showed its swizzled texels as a 640x480 linear frame. */
+    if (((s_gpu.format >> 8) & 0xF) == 2)
+        return;
+#endif
     if (!s_gpu.drawn_stale && s_gpu.drawn_offset
         && s_gpu.clip_w * s_gpu.clip_h < s_gpu.drawn_w * s_gpu.drawn_h)
         return;
@@ -2979,8 +2987,16 @@ static float *zbuf_current(int create)
 
 static void zbuf_clear(void)
 {
-    float *z = zbuf_current(1), v = zclear_value();
+    float *z, v;
     size_t k;
+#if defined(__ORBIS__)
+    /* The CPU rasteriser's depth buffer: nothing reads it while the back
+     * end draws, and clearing it was a few percent of the walker. */
+    if (backend_draws())
+        return;
+#endif
+    z = zbuf_current(1);
+    v = zclear_value();
     if (z)
         for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
             z[k] = v;
@@ -4247,6 +4263,7 @@ static int executor_alloc(void)
         backend_alloc();
     if (s_backend && s_backend->gpu_vertex_programs && !gv_vin && s_executor_lazy) {
         gv_vin = malloc((size_t)NV_MAX_INDICES * sizeof *gv_vin);
+
         gv_vidx = malloc((size_t)NV_MAX_INDICES * 6 * sizeof *gv_vidx);
         gv_slot = malloc((size_t)NV_MAX_INDICES * sizeof *gv_slot);
         gv_stamp = calloc(65536, sizeof *gv_stamp);
@@ -4386,6 +4403,121 @@ static void ffp_gather(uint32_t ix, float (*v)[4])
         fetch_attr(&s_gpu.attr[9 + st], ix, v[9 + st]);
 }
 
+#if defined(__ORBIS__)
+/* The vertex gather, moved off the walker (PS4). The walker records what
+ * fetch_attr reads -- the attribute arrays, the current values, the unique
+ * vertex indices and, for INLINE_ARRAY batches, the payload -- and the back
+ * end's thread gathers straight into its vertex ring. The two copies of 256
+ * bytes a vertex through the pipe go, and the walker, which bounds the
+ * frame, does a fraction of the work. Guest memory is still the title's
+ * when the back end reads it: every semaphore release drains the pipe
+ * before the title can see it and reuse a buffer. */
+typedef struct {
+    VertexAttr attr[NV_VERTEX_ATTRS];
+    float      imm[NV_VERTEX_ATTRS][4];
+    uint32_t   ffp, ffp_need;
+    int32_t    color_slot, tc0_slot;
+    uint32_t   inline_active, inline_count;
+    uint32_t   nu;
+    uint32_t   data[];      /* nu indices, then inline_count payload words */
+} GatherRec;
+
+static int gather_fetch(const GatherRec *g, const VertexAttr *a, uint32_t index, float out[4])
+{
+    const uint8_t *p;
+    uint32_t i;
+
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    if (!a->size || !a->stride)
+        return 0;
+    if (g->inline_active) {
+        size_t at = (size_t)a->offset + (size_t)index * a->stride;
+        if (at + 4 > (size_t)g->inline_count * 4)
+            return 0;
+        p = (const uint8_t *)(g->data + g->nu) + at;
+    } else {
+        uint64_t at = (uint64_t)a->offset + (uint64_t)index * a->stride;
+        if (!a->offset || !guest_span_ok(at, attr_elem_bytes(a)))
+            return 0;
+        p = XBOX_VA8(at);
+    }
+    switch (a->type) {
+    case 0:
+        out[0] = (float)p[2] / 255.0f;
+        out[1] = (float)p[1] / 255.0f;
+        out[2] = (float)p[0] / 255.0f;
+        out[3] = (float)p[3] / 255.0f;
+        return 1;
+    case 2:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = xbox_lef((const float *)(p) + (i));
+        return 1;
+    case 4:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = (float)p[i] / 255.0f;
+        return 1;
+    case 1:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = (float)xbox_les16((const int16_t *)(p) + (i)) / 32767.0f;
+        return 1;
+    case 5:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = (float)xbox_les16((const int16_t *)(p) + (i));
+        return 1;
+    case 6: {
+        uint32_t v = xbox_le32(p);
+        out[0] = (float)((int32_t)(v << 21) >> 21) / 1023.0f;
+        out[1] = (float)((int32_t)(v << 10) >> 21) / 1023.0f;
+        out[2] = (float)((int32_t)v >> 22) / 511.0f;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+static void gather_run(const void *rec, float (*out)[16][4])
+{
+    const GatherRec *g = (const GatherRec *)rec;
+    uint32_t u, a;
+
+    for (u = 0; u < g->nu; u++) {
+        uint32_t ix = g->data[u];
+        float (*v)[4] = out[u];
+        if (g->ffp) {
+            gather_fetch(g, &g->attr[0], ix, v[0]);
+            if (g->ffp_need & (1u << 1))
+                gather_fetch(g, &g->attr[1], ix, v[1]);
+            if (g->ffp_need & (1u << 2)) {
+                v[2][0] = 0; v[2][1] = 0; v[2][2] = 1; v[2][3] = 0;
+                if (!g->attr[2].size)
+                    memcpy(v[2], g->imm[2], sizeof v[2]);
+                else
+                    gather_fetch(g, &g->attr[2], ix, v[2]);
+            }
+            gather_fetch(g, &g->attr[g->color_slot], ix, v[3]);
+            if (g->ffp_need & (1u << 4))
+                gather_fetch(g, &g->attr[4], ix, v[4]);
+            if (g->ffp_need & (1u << 5))
+                gather_fetch(g, &g->attr[5], ix, v[5]);
+            gather_fetch(g, &g->attr[g->tc0_slot], ix, v[9]);
+            for (a = 1; a < 4; a++)
+                gather_fetch(g, &g->attr[9 + a], ix, v[9 + a]);
+        } else {
+            for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+                if (!g->attr[a].size && a < NV_VERTEX_ATTRS)
+                    memcpy(v[a], g->imm[a], sizeof v[a]);
+                else
+                    gather_fetch(g, &g->attr[a], ix, v[a]);
+            }
+        }
+    }
+}
+
+static GatherRec *s_grec;          /* the walker's record, reused per batch */
+#endif
+
 static int raster_batch_program_gpu(void)
 {
     static int off = -1;
@@ -4437,6 +4569,18 @@ static int raster_batch_program_gpu(void)
             return 0;
         }
     }
+#if defined(__ORBIS__)
+    {   /* RECOMP_GATHER_ON_BACKEND=0: the walker gathers, as before */
+        static int want = -1;
+        if (want < 0) {
+            const char *e = getenv("RECOMP_GATHER_ON_BACKEND");
+            want = !(e && e[0] == '0');
+            if (want)
+                s_grec = (GatherRec *)malloc(sizeof *s_grec
+                                             + ((size_t)NV_MAX_INDICES + NV_MAX_INLINE) * 4);
+        }
+    }
+#endif
     if (++batch_id == 0) {
         memset(gv_stamp, 0, 65536 * sizeof *gv_stamp);
         batch_id = 1;
@@ -4449,6 +4593,11 @@ static int raster_batch_program_gpu(void)
             gv_slot[i] = gv_where[ix];
             continue;
         }
+#if defined(__ORBIS__)
+        if (s_grec)
+            s_grec->data[nu] = ix;          /* gathered by the back end */
+        else
+#endif
         if (ffp)
             ffp_gather(ix, gv_vin[nu]);
         else
@@ -4515,6 +4664,31 @@ static int raster_batch_program_gpu(void)
     vb.fog_param[1] = s_gpu.fog_param[1];
     vb.ffp_f = ffp ? (const float (*)[4])s_ffp_f : NULL;
     vb.ffp_k = ffp ? (const uint32_t (*)[4])s_ffp_k : NULL;
+    vb.gather = NULL;
+    vb.gather_bytes = 0;
+    vb.gather_fn = NULL;
+#if defined(__ORBIS__)
+    if (s_grec) {
+        GatherRec *g = s_grec;
+        memcpy(g->attr, s_gpu.attr, sizeof g->attr);
+        memcpy(g->imm, s_gpu.imm_attr, sizeof g->imm);
+        g->ffp = (uint32_t)ffp;
+        g->ffp_need = s_ffp_need;
+        g->color_slot = ffp ? (int32_t)(s_ffp_color - s_gpu.attr) : 3;
+        g->tc0_slot = ffp ? (int32_t)(s_ffp_tc0 - s_gpu.attr) : 9;
+        if (g->color_slot < 0 || g->color_slot >= NV_VERTEX_ATTRS) g->color_slot = 3;
+        if (g->tc0_slot < 0 || g->tc0_slot >= NV_VERTEX_ATTRS) g->tc0_slot = 9;
+        g->nu = nu;
+        g->inline_active = (uint32_t)s_gpu.inline_active;
+        g->inline_count = s_gpu.inline_active ? s_gpu.inline_count : 0;
+        if (g->inline_count)
+            memcpy(g->data + nu, s_gpu.inline_buf, (size_t)g->inline_count * 4);
+        vb.inputs = NULL;
+        vb.gather = g;
+        vb.gather_bytes = (uint32_t)(sizeof *g + ((size_t)nu + g->inline_count) * 4);
+        vb.gather_fn = gather_run;
+    }
+#endif
     s_gpu.batches_program++;
     s_gpu.verts_program += n;
     if (s_gpu.texs[0].valid)
@@ -5759,6 +5933,12 @@ static int blit_2d_method(uint32_t subch, uint32_t method, uint32_t param)
     return 1;
 }
 
+/* The back end's thread writes a queued semaphore release (nv2a_backend_pipe.c). */
+void nv2a_pb_exec_sem_write(uint32_t va, uint32_t value)
+{
+    xbox_wr32(va, value);
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
@@ -5785,6 +5965,24 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * every release and cost a third of the frame rate, and the
              * reads it was meant for (Morrowind's save thumbnails) go
              * through the 2D blit, which syncs on its own. */
+#if defined(__ORBIS__)
+            {
+                extern int nv2a_backend_pipe_release(uint32_t va, uint32_t value);
+                static int queued = -1;
+                if (queued < 0) {
+                    const char *e = getenv("RECOMP_RELEASE_QUEUED");
+                    queued = !(e && e[0] == '0');
+                }
+                if (queued) {
+                    nv2a_pb_exec_backend_sync();          /* report polls, as before */
+                    if (nv2a_backend_pipe_release(va, param)) {
+                        extern void nv2a_pb_note_release(uint32_t va, uint32_t value);
+                        nv2a_pb_note_release(va, param);
+                        return;
+                    }
+                }
+            }
+#endif
             {
                 int st = g_nv2a_gpu_state;
                 g_nv2a_gpu_state = 5;
@@ -5799,6 +5997,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 g_nv2a_gpu_state = st;
             }
             xbox_wr32(va, param);
+#if defined(__ORBIS__)
+            {   /* the last releases, for the desync dump (nv2a_pb_scan.c) */
+                extern void nv2a_pb_note_release(uint32_t va, uint32_t value);
+                nv2a_pb_note_release(va, param);
+            }
+#endif
             return;
         }
     }
@@ -6120,7 +6324,21 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * the flip hold reads instead (nv2a_flip_hold.h). */
         if (param && (param & 0x1Fu) != 1) {
             extern int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data);
-            xbox_Nv2aGrTrap(subch, method, param);
+            /* XDK D3D's software methods are numbered from 1 in the low
+             * five bits (its handler's jump table); 0 it answers with
+             * "GPU generated an error" and a debug break. A value like that
+             * is the walk out of step with the stream, not a command:
+             * logged, and not trapped. */
+            uint32_t op = param & 0x1Fu;
+#if defined(__ORBIS__)
+            if (op == 0) {
+#else
+            if (0) {
+#endif
+                extern void nv2a_pb_dump_here(const char *why, uint32_t a, uint32_t b);
+                nv2a_pb_dump_here("software method D3D never sends", method, param);
+            } else
+                xbox_Nv2aGrTrap(subch, method, param);
         }
         if (!nv2a_pb_exec_flip_pacing()) {
             if (!imm_vertex_method(method, param))

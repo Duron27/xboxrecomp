@@ -1959,7 +1959,16 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 static DWORD WINAPI pfb_ack_thread(LPVOID param)
 {
     volatile uint32_t *r = (volatile uint32_t *)((char *)param + NV2A_ACK_PFB_FLUSH);
-#ifdef __XSDK__
+#if defined(__ORBIS__)
+    /* PS4: a 20 us sleep runs far longer, and at the default FIFO priority
+     * beside the GPU's busy threads this thread waited for a core while
+     * XDK D3D spun on the flush -- the title's hottest code, and inside the
+     * GPU DPC as well (its software-method handler flushes), which held
+     * traps for hundreds of milliseconds. Its own core, above the guest,
+     * and the 360's hot poll after each flush. */
+    xbox_HostThreadUrgent("pfb-ack");
+#endif
+#if defined(__XSDK__) || defined(__ORBIS__)
     /* The 360 kernel's shortest sleep is a clock tick, ~2 ms (xsdk
      * docs/HARDWARE.md), not 20 us: every kickoff waited that long, and
      * Morrowind's level load (a kickoff per record) sat on its loading
@@ -1972,12 +1981,40 @@ static DWORD WINAPI pfb_ack_thread(LPVOID param)
 
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         if (xbox_le32((const void *)r) & 0x00010000u) {
+#if defined(__ORBIS__)
+            /* Back-pressure. XDK D3D reuses its ring by fence records that
+             * assume the GPU is never a whole ring behind -- true of the
+             * hardware, not of a slow front end: Morrowind's writer lapped
+             * the walk, found a two-laps-old record for the space it wanted
+             * and wrote over commands not yet read (fences 0x789.. written
+             * while the walk had released 0x767). Every kickoff flushes
+             * first, so holding the flush's ack while the walk is over half
+             * a ring behind holds the writer there, as a busy GPU would.
+             * Never while a software method waits (D3D's DPC flushes too),
+             * and not past 100 ms. */
+            {
+                extern uint32_t nv2a_pb_backlog(uint32_t *ring_bytes);
+                extern int xbox_Nv2aGrTrapPending(void);
+                static uint64_t held_since;
+                uint32_t ring = 0, behind = nv2a_pb_backlog(&ring);
+                if (ring && behind > ring / 2 && !xbox_Nv2aGrTrapPending()) {
+                    uint64_t now = xbox_HostNowNs();
+                    if (!held_since)
+                        held_since = now;
+                    if (now - held_since < 100000000ull) {
+                        xbox_HostSleepNs(20000);
+                        continue;
+                    }
+                }
+                held_since = 0;
+            }
+#endif
             xbox_atomic_and32(r, ~0x00010000u);
-#ifdef __XSDK__
+#if defined(__XSDK__) || defined(__ORBIS__)
             hot_until = xbox_HostNowNs() + FLUSH_HOT_NS;
 #endif
         }
-#ifdef __XSDK__
+#if defined(__XSDK__) || defined(__ORBIS__)
         if (hot_until && xbox_HostNowNs() < hot_until)
             continue;
         hot_until = 0;

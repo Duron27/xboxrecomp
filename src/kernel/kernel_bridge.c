@@ -1447,6 +1447,12 @@ static void bridge_NtAllocateVirtualMemory(void)
             if (vm_status == 0) {
                 xbox_wr32(base_ptr, vm_base);
                 xbox_wr32(size_ptr, vm_size);
+            } else {
+                static unsigned vm_fails;
+                if (vm_fails++ < 32)
+                    fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory FAILED (extended VMA): "
+                                    "base=0x%08X size=%u type=0x%X status=0x%08X caller=0x%08X\n",
+                            base_hint, size, alloc_type, vm_status, g_xbox_kernel_caller);
             }
             g_eax = vm_status;
             return;
@@ -1454,6 +1460,8 @@ static void bridge_NtAllocateVirtualMemory(void)
     }
 
     if (size == 0) {
+        fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory FAILED: size 0 (base=0x%08X type=0x%X) "
+                        "caller=0x%08X\n", base_hint, alloc_type, g_xbox_kernel_caller);
         g_eax = 0xC0000045u; /* STATUS_INVALID_PAGE_PROTECTION */
         return;
     }
@@ -1587,6 +1595,11 @@ static void bridge_NtAllocateVirtualMemory(void)
         }
     }
     if (!xbox_va) {
+        static unsigned nomem;
+        if (nomem++ < 32)
+            fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory FAILED: base=0x%08X size=%u "
+                            "type=0x%X -> STATUS_NO_MEMORY caller=0x%08X\n",
+                    base_hint, size, alloc_type, g_xbox_kernel_caller);
         g_eax = 0xC0000017u; /* STATUS_NO_MEMORY */
         return;
     }
@@ -3635,6 +3648,7 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
     int r = XBOX_VBL_ACK_ON_TIME;
 
     (void)unused;
+    xbox_HostThreadUrgent("vblank-ack");
     for (;;) {
         long late_ms;
 
@@ -4010,6 +4024,11 @@ static int gr_trap_enabled(void)
 }
 
 /* Called by the executor. Returns 1 when a handler answered. */
+/* Where a trap's wait goes, past the ISR call: the ISR itself, until the
+ * timer thread's drain ran a DPC, and that DPC (first one only). 0: not
+ * seen during this trap. */
+static volatile uint64_t g_gr_isr_end_ns, g_gr_dpc0_ns, g_gr_dpc1_ns;
+
 int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
 {
     static unsigned shown, timeouts;
@@ -4044,6 +4063,7 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
     answered_seen = 0;
     g_gr_isr_ns = 0;
     g_gr_masked_ns = 0;
+    g_gr_isr_end_ns = g_gr_dpc0_ns = g_gr_dpc1_ns = 0;
     {
         extern volatile int g_nv2a_gpu_state;
         g_nv2a_gpu_state = 6;       /* waiting for the title's ISR (restored below) */
@@ -4072,6 +4092,28 @@ int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data)
         /* Where the wait went: until the timer thread called the ISR
          * (masked meanwhile: an earlier DPC still running), then the
          * ISR and DPC until the title wrote the FIFO back. */
+        {   /* the ISR, the wait for a DPC, the DPC */
+            static long long isr_us, gap_us, dpc_us, w_isr, w_noisr, w_nodpc, w_tail;
+            static unsigned n_dpc, n_isr, n_nodpc;
+            if (g_gr_isr_ns) { n_isr++; w_isr += el; } else w_noisr += el;
+            if (g_gr_isr_ns && !g_gr_dpc0_ns) { n_nodpc++; w_nodpc += el; }
+            if (g_gr_dpc1_ns) w_tail += now - (long long)(g_gr_dpc1_ns / 1000);
+            if (g_gr_isr_ns && g_gr_isr_end_ns > g_gr_isr_ns)
+                isr_us += (long long)((g_gr_isr_end_ns - g_gr_isr_ns) / 1000);
+            if (g_gr_isr_end_ns && g_gr_dpc0_ns > g_gr_isr_end_ns) {
+                gap_us += (long long)((g_gr_dpc0_ns - g_gr_isr_end_ns) / 1000);
+                n_dpc++;
+            }
+            if (g_gr_dpc1_ns > g_gr_dpc0_ns && g_gr_dpc0_ns)
+                dpc_us += (long long)((g_gr_dpc1_ns - g_gr_dpc0_ns) / 1000);
+            if (now - t0 >= 10000000LL) {
+                fprintf(stderr, "  [NV2A] trap split: ISR %lld ms, ISR->timer DPC %lld ms (%u DPCs), DPC %lld ms;"
+                        " waits: our ISR %u/%lld ms (no timer DPC %u/%lld ms), masked %lld ms, DPC end->answer %lld ms\n",
+                        isr_us / 1000, gap_us / 1000, n_dpc, dpc_us / 1000, n_isr, w_isr / 1000,
+                        n_nodpc, w_nodpc / 1000, w_noisr / 1000, w_tail / 1000);
+                isr_us = gap_us = dpc_us = w_isr = w_noisr = w_nodpc = w_tail = 0; n_dpc = n_isr = n_nodpc = 0;
+            }
+        }
         if (g_gr_isr_ns)
             to_isr += (long long)(g_gr_isr_ns / 1000) - start_us;
         else
@@ -4152,6 +4194,7 @@ static void kernel_gr_trap_tick(void)
     {
         int gated = xbox_DispatchGateTryEnter();
         int r = kernel_call_isr(NV2A_VECTOR);
+        g_gr_isr_end_ns = xbox_HostNowNs();
         if (gated)
             xbox_DispatchGateLeave();
         if (trace)
@@ -4303,11 +4346,16 @@ static int kernel_drain_dpcs(int *ran)
                         nv2a_rd(0x100), nv2a_rd(0x400100),
                         nv2a_rd(0x400720), nv2a_rd(0x3214),
                         nv2a_rd(0x3220));
+            int first = d.dpc && g_gr_trap_state == 2 && !g_gr_dpc0_ns;
+            if (first)
+                g_gr_dpc0_ns = xbox_HostNowNs();
             if (d.dpc && kernel_run_dpc(d.dpc, d.arg1, d.arg2)) {
                 extern volatile long g_dpc_stat_timer;
                 (*ran)++;
                 g_dpc_stat_timer++;
             }
+            if (first)
+                g_gr_dpc1_ns = xbox_HostNowNs();
             if (tr)
                 fprintf(stderr, "  [GRTRAP]   after: PMC %08X GI %08X FIFO %u CACHE1 %08X PUSH %08X\n",
                         nv2a_rd(0x100), nv2a_rd(0x400100),

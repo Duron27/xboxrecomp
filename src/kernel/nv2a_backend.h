@@ -142,6 +142,13 @@ typedef struct {
      * v5 fog coordinate, v9..v12 texture coordinates. */
     const float     (*ffp_f)[4];        /* 192 */
     const uint32_t  (*ffp_k)[4];        /* 136 */
+    /* Non-NULL (PS4): `inputs` is not gathered; the back end calls
+     * gather_fn(gather, out) to write the ninputs vertices itself, from
+     * guest memory, on its own thread. `gather` is gather_bytes long and
+     * self-contained (the pipe copies it). */
+    const void       *gather;
+    uint32_t          gather_bytes;
+    void            (*gather_fn)(const void *gather, float (*out)[16][4]);
 } Nv2aVshBatch;
 
 typedef struct {
