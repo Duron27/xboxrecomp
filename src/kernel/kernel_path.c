@@ -101,6 +101,20 @@ static const path_rule s_rules[] = {
     { "\\??\\F:\\",                           4, "\\HDD0\\F",  "/F"          },
     { "G:\\",                                 4, "\\HDD0\\G",  "/G"          },
     { "\\??\\G:\\",                           4, "\\HDD0\\G",  "/G"          },
+#if defined(__linux__) || defined(__ORBIS__)
+    /* H: to N:, Partition8-14, which dashboards and homebrew (the Homebrew
+     * Store's HDD0-H: and on) probe for a bigger disk's extra partitions.
+     * Each is RECOMP_DRIVE_<letter> when set (a front end hands one of its
+     * own folders to the title as a drive), else <HDD root>/<letter>; with
+     * neither folder there the drive is absent, as on a stock disk. */
+    { "\\Device\\Harddisk0\\Partition8\\",    4, "\\HDD0\\H",  "/H"          },
+    { "\\Device\\Harddisk0\\Partition9\\",    4, "\\HDD0\\I",  "/I"          },
+    { "\\Device\\Harddisk0\\Partition10\\",   4, "\\HDD0\\J",  "/J"          },
+    { "\\Device\\Harddisk0\\Partition11\\",   4, "\\HDD0\\K",  "/K"          },
+    { "\\Device\\Harddisk0\\Partition12\\",   4, "\\HDD0\\L",  "/L"          },
+    { "\\Device\\Harddisk0\\Partition13\\",   4, "\\HDD0\\M",  "/M"          },
+    { "\\Device\\Harddisk0\\Partition14\\",   4, "\\HDD0\\N",  "/N"          },
+#endif
     /* The bare device, for a title that opens the volume itself. */
     { "\\Device\\CdRom0",                     0, NULL,         NULL          },
     /* The rest of the disk. Partition 0 is the whole raw device, 2 holds
@@ -992,6 +1006,8 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
  * the disc. Titles parse it: XBMC strips "\Device\Harddisk0\Partition1\"
  * (29 characters) to find its home, and the disc form, 26 characters long,
  * gave it a length of -3 that cleared memory until it faulted. */
+static void hdd_part_root(const char *sub, char *root, size_t n);
+
 int xbox_path_device_for_host(const char *host, char *out, size_t n)
 {
     static const struct { const char *dir; const char *dev; } parts[] = {
@@ -1023,6 +1039,26 @@ int xbox_path_device_for_host(const char *host, char *out, size_t n)
             }
         }
     }
+#if defined(__linux__) || defined(__ORBIS__)
+    /* H: to N:, wherever their folders are. */
+    if (realpath(host, real_file)) {
+        for (char l = 'H'; l <= 'N'; l++) {
+            char sub[3] = { '/', l, 0 }, root[MAX_PATH], real_root[MAX_PATH];
+            size_t rl;
+            hdd_part_root(sub, root, sizeof root);
+            if (!realpath(root, real_root)) continue;
+            rl = strlen(real_root);
+            if (!strncmp(real_file, real_root, rl) && real_file[rl] == '/') {
+                const char *rest = real_file + rl + 1;
+                size_t k = (size_t)snprintf(out, n, "\\Device\\Harddisk0\\Partition%d\\", 8 + (l - 'H'));
+                for (; *rest && k + 1 < n; rest++)
+                    out[k++] = *rest == '/' ? '\\' : *rest;
+                out[k < n ? k : n - 1] = 0;
+                return *rest == 0;
+            }
+        }
+    }
+#endif
     return snprintf(out, n, "\\Device\\CdRom0\\%s", base) < (int)n;
 }
 
@@ -1054,6 +1090,26 @@ static void join_folded(char *out, size_t n, const char *base, const char *rest)
     fold_case(out, blen);
 }
 
+/* The folder behind a partition rule: <HDD root><sub>, or for H: to N:
+ * RECOMP_DRIVE_<letter> when that is set. */
+static void hdd_part_root(const char *sub, char *root, size_t n)
+{
+#if defined(__linux__) || defined(__ORBIS__)
+    if (sub[0] == '/' && sub[1] >= 'H' && sub[1] <= 'N' && !sub[2]) {
+        char name[] = "RECOMP_DRIVE_?";
+        const char *ov;
+        name[sizeof name - 2] = sub[1];
+        ov = getenv(name);
+        if (ov && ov[0]) {
+            snprintf(root, n, "%s", ov);
+            strip_trailing_slash(root);
+            return;
+        }
+    }
+#endif
+    snprintf(root, n, "%s%s", s_hdd_dir, sub);
+}
+
 /* A path on a virtual HDD partition (rules 3 and 4). The HDD copy wins when
  * there is one. Under rule 3 a path the HDD lacks and the game dir has is
  * read from the game dir; anything else -- a file about to be created --
@@ -1066,7 +1122,7 @@ static BOOL hdd_translate(const char *xbox_path, const char *rest, const path_ru
     char root[MAX_PATH], game[MAX_PATH];
     struct stat st;
 
-    snprintf(root, sizeof root, "%s%s", s_hdd_dir, r->sub_posix);
+    hdd_part_root(r->sub_posix, root, sizeof root);
     join_folded(out, n, root, rest);
     if (r->to_save == 3 && lstat(out, &st) != 0) {
         join_folded(game, sizeof game, s_game_dir, rest);
