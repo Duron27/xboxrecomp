@@ -1963,7 +1963,15 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
                 const char* p = w32_handle_path(FileHandle);
                 if (p) {
                     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", p);
+#if defined(__linux__) || defined(__ORBIS__)
+                    /* A directory handle too: unlink() refuses those, so a
+                     * title's recursive delete left every folder behind.
+                     * The title empties it first, as NT requires. */
+                    if (unlink(p) != 0 && (errno == EISDIR || errno == EPERM))
+                        rmdir(p);
+#else
                     unlink(p);
+#endif
                 }
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
