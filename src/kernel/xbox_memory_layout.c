@@ -1981,7 +1981,7 @@ static DWORD WINAPI pfb_ack_thread(LPVOID param)
 
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         if (xbox_le32((const void *)r) & 0x00010000u) {
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
             /* Back-pressure. XDK D3D reuses its ring by fence records that
              * assume the GPU is never a whole ring behind -- true of the
              * hardware, not of a slow front end: Morrowind's writer lapped

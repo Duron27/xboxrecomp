@@ -5322,7 +5322,10 @@ static NTSTATUS bridge_create_file_impl(
                     gpath, (unsigned)disposition, (unsigned)options, (unsigned)access, (unsigned)share,
                     g_xbox_kernel_caller, status);
     }
-    fflush(stderr);
+#if defined(__XSDK__)
+    if (!recomp_log_quiet())
+#endif
+        fflush(stderr);
     return st;
 }
 

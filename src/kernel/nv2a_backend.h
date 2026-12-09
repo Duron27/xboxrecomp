@@ -242,6 +242,12 @@ typedef struct {
     int gpu_vertex_programs;
     /* Nonzero: it also takes fixed-function ones (Nv2aVshBatch.ffp_f). */
     int gpu_ffp;
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+    /* Optional: whether the GPU can run this program (the 360 compiles each
+     * program to a shader of its own, and one may not fit); 0 sends the
+     * batch through the CPU interpreter. */
+    int (*program_ok)(const uint32_t (*prog)[4], uint32_t ninstr);
+#endif
 } Nv2aBackend;
 
 /* Register (or, with NULL, remove) the back end. Call before the title starts

@@ -69,7 +69,11 @@ typedef struct {
  * fixed-function state changes every draw (each object's matrices). */
 typedef struct {
     float    f[92][4];
+#if defined(__XSDK__)
+    float    k[10][4];
+#else
     uint32_t k[8][4];
+#endif
     float    p0[4];
     float    p1[4];
 } Nv2aVkFfpUniforms;
@@ -77,5 +81,10 @@ typedef struct {
 /* GLSL -> SPIR-V. stage: 0 vertex, 1 fragment. Returns malloc'd words, or
  * NULL with the compiler's log on stderr. */
 uint32_t *nv2a_vk_compile(const char *src, int stage, size_t *nwords);
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+/* An NV2A vertex program as its own vertex shader (nv2a_vk_vprog.c): the
+ * GLSL's length, or -1 if cap was too small. */
+int nv2a_vk_vprog_glsl(const uint32_t (*prog)[4], uint32_t ninstr, char *buf, size_t cap);
+#endif
 
 #endif

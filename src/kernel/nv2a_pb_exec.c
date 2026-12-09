@@ -53,6 +53,12 @@
 #endif
 
 #include "xbox_va.h"
+#if defined(__XSDK__) && defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#endif
 
 uint64_t g_nv2a_prof[NV2A_PROF_N];
 int nv2a_prof_on(void)
@@ -1099,8 +1105,124 @@ static int decode_le32(const Nv2aTexture *tex, uint8_t *dst)
         for (y = 0; y < h; y++) {
             const uint32_t *p = (const uint32_t *)XBOX_VA8(tex->offset + y * tex->pitch);
             uint32_t *o = out + (size_t)y * w;
+#if defined(__XSDK__) && defined(__ALTIVEC__)
+            x = 0;
+            while (x < w && ((uintptr_t)(o + x) & 15u)) {
+                o[x] = p[x] | amask;
+                x++;
+            }
+            {
+                const unsigned int *ps = (const unsigned int *)(p + x);
+                unsigned int *os = (unsigned int *)(o + x);
+                uint32_t rem = w - x;
+                if (rem >= 4) {
+                    if (((uintptr_t)ps & 15u) == 0) {
+                        if (amask) {
+                            __vector unsigned int vam = { amask, amask, amask, amask };
+                            while (rem >= 32) {
+                                __builtin_prefetch((const uint8_t *)ps + 1024);
+                                __vector unsigned int v0 = vec_or(vec_ld(0,   ps), vam);
+                                __vector unsigned int v1 = vec_or(vec_ld(16,  ps), vam);
+                                __vector unsigned int v2 = vec_or(vec_ld(32,  ps), vam);
+                                __vector unsigned int v3 = vec_or(vec_ld(48,  ps), vam);
+                                __vector unsigned int v4 = vec_or(vec_ld(64,  ps), vam);
+                                __vector unsigned int v5 = vec_or(vec_ld(80,  ps), vam);
+                                __vector unsigned int v6 = vec_or(vec_ld(96,  ps), vam);
+                                __vector unsigned int v7 = vec_or(vec_ld(112, ps), vam);
+                                vec_st(v0, 0,   os);
+                                vec_st(v1, 16,  os);
+                                vec_st(v2, 32,  os);
+                                vec_st(v3, 48,  os);
+                                vec_st(v4, 64,  os);
+                                vec_st(v5, 80,  os);
+                                vec_st(v6, 96,  os);
+                                vec_st(v7, 112, os);
+                                ps += 32; os += 32; rem -= 32;
+                            }
+                            while (rem >= 4) {
+                                vec_st(vec_or(vec_ld(0, ps), vam), 0, os);
+                                ps += 4; os += 4; rem -= 4;
+                            }
+                        } else {
+                            while (rem >= 32) {
+                                __builtin_prefetch((const uint8_t *)ps + 1024);
+                                __vector unsigned int v0 = vec_ld(0,   ps);
+                                __vector unsigned int v1 = vec_ld(16,  ps);
+                                __vector unsigned int v2 = vec_ld(32,  ps);
+                                __vector unsigned int v3 = vec_ld(48,  ps);
+                                __vector unsigned int v4 = vec_ld(64,  ps);
+                                __vector unsigned int v5 = vec_ld(80,  ps);
+                                __vector unsigned int v6 = vec_ld(96,  ps);
+                                __vector unsigned int v7 = vec_ld(112, ps);
+                                vec_st(v0, 0,   os);
+                                vec_st(v1, 16,  os);
+                                vec_st(v2, 32,  os);
+                                vec_st(v3, 48,  os);
+                                vec_st(v4, 64,  os);
+                                vec_st(v5, 80,  os);
+                                vec_st(v6, 96,  os);
+                                vec_st(v7, 112, os);
+                                ps += 32; os += 32; rem -= 32;
+                            }
+                            while (rem >= 4) {
+                                vec_st(vec_ld(0, ps), 0, os);
+                                ps += 4; os += 4; rem -= 4;
+                            }
+                        }
+                    } else {
+                        __vector unsigned int vam = { amask, amask, amask, amask };
+                        __vector unsigned char perm = vec_lvsl(0, (const unsigned char *)ps);
+                        __vector unsigned int cur = vec_ld(0, ps);
+                        while (rem >= 32) {
+                            __builtin_prefetch((const uint8_t *)ps + 1024);
+                            __vector unsigned int n0 = vec_ld(16,  ps);
+                            __vector unsigned int n1 = vec_ld(32,  ps);
+                            __vector unsigned int n2 = vec_ld(48,  ps);
+                            __vector unsigned int n3 = vec_ld(64,  ps);
+                            __vector unsigned int n4 = vec_ld(80,  ps);
+                            __vector unsigned int n5 = vec_ld(96,  ps);
+                            __vector unsigned int n6 = vec_ld(112, ps);
+                            __vector unsigned int n7 = vec_ld(128, ps);
+                            __vector unsigned int v0 = vec_or(vec_perm(cur, n0, perm), vam);
+                            __vector unsigned int v1 = vec_or(vec_perm(n0,  n1, perm), vam);
+                            __vector unsigned int v2 = vec_or(vec_perm(n1,  n2, perm), vam);
+                            __vector unsigned int v3 = vec_or(vec_perm(n2,  n3, perm), vam);
+                            __vector unsigned int v4 = vec_or(vec_perm(n3,  n4, perm), vam);
+                            __vector unsigned int v5 = vec_or(vec_perm(n4,  n5, perm), vam);
+                            __vector unsigned int v6 = vec_or(vec_perm(n5,  n6, perm), vam);
+                            __vector unsigned int v7 = vec_or(vec_perm(n6,  n7, perm), vam);
+                            vec_st(v0, 0,   os);
+                            vec_st(v1, 16,  os);
+                            vec_st(v2, 32,  os);
+                            vec_st(v3, 48,  os);
+                            vec_st(v4, 64,  os);
+                            vec_st(v5, 80,  os);
+                            vec_st(v6, 96,  os);
+                            vec_st(v7, 112, os);
+                            cur = n7;
+                            ps += 32; os += 32; rem -= 32;
+                        }
+                        while (rem >= 4) {
+                            __vector unsigned int nxt = vec_ld(16, ps);
+                            vec_st(vec_or(vec_perm(cur, nxt, perm), vam), 0, os);
+                            cur = nxt;
+                            ps += 4; os += 4; rem -= 4;
+                        }
+                    }
+                }
+                for (x = w - rem; x < w; x++)
+                    o[x] = p[x] | amask;
+            }
+#elif defined(__XSDK__)
+            if (!amask)
+                memcpy(o, p, (size_t)w * 4);
+            else
+                for (x = 0; x < w; x++)
+                    o[x] = p[x] | amask;
+#else
             for (x = 0; x < w; x++)
                 o[x] = p[x] | amask;
+#endif
         }
         return 1;
     }
@@ -1110,6 +1232,113 @@ static int decode_le32(const Nv2aTexture *tex, uint8_t *dst)
         if (!ts || !swz_prep(w, h, &mx, &my))
             return 0;
         xo = s_xo;
+#if defined(__XSDK__) && defined(__ALTIVEC__)
+        /* Vectorized 8x8 Morton-block unswizzle: every aligned 8x8 block in a
+         * power-of-two swizzled 32-bit texture is 256 contiguous bytes (exactly
+         * 2 Xenon cache lines), arranged as four 4x4 quadrants of four 2x2 quads.
+         * Unswizzle 8 full rows into an L1/L2-hot strip buffer with VMX vperm,
+         * then stream the 8 linear rows sequentially into write-combined out in
+         * 128-byte VMX bursts (avoiding per-pixel WC flushes). */
+        if (w >= 8 && h >= 8 && w <= 2048
+            && ((uintptr_t)src & 15u) == 0 && ((uintptr_t)out & 15u) == 0) {
+            static uint32_t s_unswz[8 * 2048] __attribute__((aligned(128)));
+            const __vector unsigned char plo = {
+                 0, 1, 2, 3,  4, 5, 6, 7, 16,17,18,19, 20,21,22,23
+            };
+            const __vector unsigned char phi = {
+                 8, 9,10,11, 12,13,14,15, 24,25,26,27, 28,29,30,31
+            };
+            const __vector unsigned int vam = { amask, amask, amask, amask };
+            for (ty = 0; ty < h; ty += 8) {
+                uint32_t yb = swizzle_deposit(ty, my);
+                unsigned int *r0 = (unsigned int *)(s_unswz + (size_t)0 * w);
+                unsigned int *r1 = (unsigned int *)(s_unswz + (size_t)1 * w);
+                unsigned int *r2 = (unsigned int *)(s_unswz + (size_t)2 * w);
+                unsigned int *r3 = (unsigned int *)(s_unswz + (size_t)3 * w);
+                unsigned int *r4 = (unsigned int *)(s_unswz + (size_t)4 * w);
+                unsigned int *r5 = (unsigned int *)(s_unswz + (size_t)5 * w);
+                unsigned int *r6 = (unsigned int *)(s_unswz + (size_t)6 * w);
+                unsigned int *r7 = (unsigned int *)(s_unswz + (size_t)7 * w);
+                for (tx = 0; tx < w; tx += 8) {
+                    const unsigned int *b = (const unsigned int *)(src + (xo[tx] | yb));
+                    __vector unsigned int v0, v1, v2, v3;
+                    if (tx + 16 < w) {
+                        const uint8_t *pf = (const uint8_t *)(src + (xo[tx + 16] | yb));
+                        __builtin_prefetch(pf);
+                        __builtin_prefetch(pf + 128);
+                    }
+                    /* Quadrant (0..3, 0..3): b[0..15] */
+                    v0 = vec_ld(0,  b); v1 = vec_ld(16, b);
+                    v2 = vec_ld(32, b); v3 = vec_ld(48, b);
+                    vec_st(vec_perm(v0, v1, plo), 0, r0 + tx);
+                    vec_st(vec_perm(v0, v1, phi), 0, r1 + tx);
+                    vec_st(vec_perm(v2, v3, plo), 0, r2 + tx);
+                    vec_st(vec_perm(v2, v3, phi), 0, r3 + tx);
+                    /* Quadrant (4..7, 0..3): b[16..31] */
+                    v0 = vec_ld(64, b); v1 = vec_ld(80, b);
+                    v2 = vec_ld(96, b); v3 = vec_ld(112, b);
+                    vec_st(vec_perm(v0, v1, plo), 0, r0 + tx + 4);
+                    vec_st(vec_perm(v0, v1, phi), 0, r1 + tx + 4);
+                    vec_st(vec_perm(v2, v3, plo), 0, r2 + tx + 4);
+                    vec_st(vec_perm(v2, v3, phi), 0, r3 + tx + 4);
+                    /* Quadrant (0..3, 4..7): b[32..47] */
+                    v0 = vec_ld(128, b); v1 = vec_ld(144, b);
+                    v2 = vec_ld(160, b); v3 = vec_ld(176, b);
+                    vec_st(vec_perm(v0, v1, plo), 0, r4 + tx);
+                    vec_st(vec_perm(v0, v1, phi), 0, r5 + tx);
+                    vec_st(vec_perm(v2, v3, plo), 0, r6 + tx);
+                    vec_st(vec_perm(v2, v3, phi), 0, r7 + tx);
+                    /* Quadrant (4..7, 4..7): b[48..63] */
+                    v0 = vec_ld(192, b); v1 = vec_ld(208, b);
+                    v2 = vec_ld(224, b); v3 = vec_ld(240, b);
+                    vec_st(vec_perm(v0, v1, plo), 0, r4 + tx + 4);
+                    vec_st(vec_perm(v0, v1, phi), 0, r5 + tx + 4);
+                    vec_st(vec_perm(v2, v3, plo), 0, r6 + tx + 4);
+                    vec_st(vec_perm(v2, v3, phi), 0, r7 + tx + 4);
+                }
+                {
+                    /* Stream 8*w pixels sequentially into WC dst (always a multiple of 32). */
+                    const unsigned int *ps = (const unsigned int *)s_unswz;
+                    unsigned int *os = (unsigned int *)(out + (size_t)ty * w);
+                    uint32_t rem = w * 8u;
+                    if (amask) {
+                        while (rem >= 32) {
+                            __vector unsigned int s0 = vec_or(vec_ld(0,   ps), vam);
+                            __vector unsigned int s1 = vec_or(vec_ld(16,  ps), vam);
+                            __vector unsigned int s2 = vec_or(vec_ld(32,  ps), vam);
+                            __vector unsigned int s3 = vec_or(vec_ld(48,  ps), vam);
+                            __vector unsigned int s4 = vec_or(vec_ld(64,  ps), vam);
+                            __vector unsigned int s5 = vec_or(vec_ld(80,  ps), vam);
+                            __vector unsigned int s6 = vec_or(vec_ld(96,  ps), vam);
+                            __vector unsigned int s7 = vec_or(vec_ld(112, ps), vam);
+                            vec_st(s0, 0,   os); vec_st(s1, 16,  os);
+                            vec_st(s2, 32,  os); vec_st(s3, 48,  os);
+                            vec_st(s4, 64,  os); vec_st(s5, 80,  os);
+                            vec_st(s6, 96,  os); vec_st(s7, 112, os);
+                            ps += 32; os += 32; rem -= 32;
+                        }
+                    } else {
+                        while (rem >= 32) {
+                            __vector unsigned int s0 = vec_ld(0,   ps);
+                            __vector unsigned int s1 = vec_ld(16,  ps);
+                            __vector unsigned int s2 = vec_ld(32,  ps);
+                            __vector unsigned int s3 = vec_ld(48,  ps);
+                            __vector unsigned int s4 = vec_ld(64,  ps);
+                            __vector unsigned int s5 = vec_ld(80,  ps);
+                            __vector unsigned int s6 = vec_ld(96,  ps);
+                            __vector unsigned int s7 = vec_ld(112, ps);
+                            vec_st(s0, 0,   os); vec_st(s1, 16,  os);
+                            vec_st(s2, 32,  os); vec_st(s3, 48,  os);
+                            vec_st(s4, 64,  os); vec_st(s5, 80,  os);
+                            vec_st(s6, 96,  os); vec_st(s7, 112, os);
+                            ps += 32; os += 32; rem -= 32;
+                        }
+                    }
+                }
+            }
+            return 1;
+        }
+#endif
         for (y = 0; y < ts; y++)
             yt[y] = swizzle_deposit(y, my);
         for (ty = 0; ty < h; ty += ts) {
@@ -2989,7 +3218,7 @@ static void zbuf_clear(void)
 {
     float *z, v;
     size_t k;
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     /* The CPU rasteriser's depth buffer: nothing reads it while the back
      * end draws, and clearing it was a few percent of the walker. */
     if (backend_draws())
@@ -4403,8 +4632,8 @@ static void ffp_gather(uint32_t ix, float (*v)[4])
         fetch_attr(&s_gpu.attr[9 + st], ix, v[9 + st]);
 }
 
-#if defined(__ORBIS__)
-/* The vertex gather, moved off the walker (PS4). The walker records what
+#if defined(__ORBIS__) || defined(__XSDK__)
+/* The vertex gather, moved off the walker (PS4 / 360). The walker records what
  * fetch_attr reads -- the attribute arrays, the current values, the unique
  * vertex indices and, for INLINE_ARRAY batches, the payload -- and the back
  * end's thread gathers straight into its vertex ring. The two copies of 256
@@ -4553,6 +4782,10 @@ static int raster_batch_program_gpu(void)
         ffp_pack_state();
     } else if (!nv2a_vsh_program_span(&prog, &ninstr, &consts))
         return 0;
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+    if (!ffp && s_backend->program_ok && !s_backend->program_ok(prog, ninstr))
+        return 0;
+#endif
     if (!gv_vin) {
         s_executor_lazy = 1;
         executor_alloc();
@@ -4561,7 +4794,7 @@ static int raster_batch_program_gpu(void)
             return 0;
         }
     }
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     int gf_raw = 0;
     {   /* RECOMP_GATHER_ON_BACKEND=0: the walker gathers, as before */
         static int want = -1, gfetch_on = -1;
@@ -4570,7 +4803,12 @@ static int raster_batch_program_gpu(void)
             const char *gf = getenv("RECOMP_VK_GPU_FETCH");
             const char *gr = getenv("RECOMP_PS4_GPU_RAM");
             want = !(e && e[0] == '0');
+#if defined(__ORBIS__)
             gfetch_on = (gf && gf[0] == '1') && (gr && gr[0] == '1');
+#else
+            (void)gf; (void)gr;
+            gfetch_on = 0;
+#endif
             if (want)
                 s_grec = (GatherRec *)malloc(sizeof *s_grec
                                              + ((size_t)NV_MAX_INDICES + NV_MAX_INLINE) * 4);
@@ -4596,7 +4834,7 @@ static int raster_batch_program_gpu(void)
                 gv_slot[i] = gv_where[ix];
                 continue;
             }
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
             if (s_grec)
                 s_grec->data[nu] = ix;          /* gathered by the back end */
             else
@@ -4618,7 +4856,7 @@ static int raster_batch_program_gpu(void)
             nu++;
         }
     }
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     const uint32_t *idx_src = gf_raw ? s_gpu.idx : gv_slot;
 #define TRI(x, y, z) (gv_vidx[ni++] = idx_src[x], gv_vidx[ni++] = idx_src[y], gv_vidx[ni++] = idx_src[z])
 #else
@@ -4680,7 +4918,7 @@ static int raster_batch_program_gpu(void)
     vb.const_rev = 0;
     if (!ffp)
         nv2a_vsh_revisions(&vb.prog_rev, &vb.const_rev);
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     if (s_grec) {
         GatherRec *g = s_grec;
         memcpy(g->attr, s_gpu.attr, sizeof g->attr);
@@ -6013,7 +6251,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * every release and cost a third of the frame rate, and the
              * reads it was meant for (Morrowind's save thumbnails) go
              * through the 2D blit, which syncs on its own. */
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
             {
                 extern int nv2a_backend_pipe_release(uint32_t va, uint32_t value);
                 static int queued = -1;
@@ -6045,7 +6283,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 g_nv2a_gpu_state = st;
             }
             xbox_wr32(va, param);
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
             {   /* the last releases, for the desync dump (nv2a_pb_scan.c) */
                 extern void nv2a_pb_note_release(uint32_t va, uint32_t value);
                 nv2a_pb_note_release(va, param);
@@ -6378,7 +6616,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * is the walk out of step with the stream, not a command:
              * logged, and not trapped. */
             uint32_t op = param & 0x1Fu;
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
             if (op == 0) {
 #else
             if (0) {

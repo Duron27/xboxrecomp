@@ -1986,8 +1986,8 @@ VOID GetLocalTime(LPSYSTEMTIME st)
 
 ULONGLONG GetTickCount64(void)
 {
-#if defined(__ORBIS__)
-    return xbox_HostNowNs() / 1000000ULL;   /* TSC: no system call */
+#if defined(__ORBIS__) || defined(__XSDK__)
+    return xbox_HostNowNs() / 1000000ULL;   /* TSC/timebase: no system call */
 #endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1998,8 +1998,8 @@ DWORD GetTickCount(void) { return (DWORD)GetTickCount64(); }
 
 BOOL QueryPerformanceCounter(PLARGE_INTEGER count)
 {
-#if defined(__ORBIS__)
-    count->QuadPart = (LONGLONG)xbox_HostNowNs();   /* TSC: no system call */
+#if defined(__ORBIS__) || defined(__XSDK__)
+    count->QuadPart = (LONGLONG)xbox_HostNowNs();   /* TSC/timebase: no system call */
     return TRUE;
 #endif
     struct timespec ts;

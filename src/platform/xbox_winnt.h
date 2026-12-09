@@ -210,15 +210,29 @@ typedef LONG               HRESULT;
 typedef LONG               NTSTATUS;
 
 /* ---- LARGE_INTEGER / ULARGE_INTEGER ------------------------------------ */
+/* HighPart/LowPart must match QuadPart's host endianness so code that writes
+ * LowPart/HighPart (e.g. NtReadFile ByteOffset) and reads QuadPart -- or sets
+ * QuadPart (e.g. QueryPerformanceCounter) and reads LowPart/HighPart -- agrees
+ * on big-endian hosts like Xbox 360. */
 typedef union _LARGE_INTEGER {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    struct { LONG  HighPart; DWORD LowPart; };
+    struct { LONG  HighPart; DWORD LowPart; } u;
+#else
     struct { DWORD LowPart; LONG  HighPart; };
     struct { DWORD LowPart; LONG  HighPart; } u;
+#endif
     LONGLONG QuadPart;
 } LARGE_INTEGER, *PLARGE_INTEGER;
 
 typedef union _ULARGE_INTEGER {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    struct { DWORD HighPart; DWORD LowPart; };
+    struct { DWORD HighPart; DWORD LowPart; } u;
+#else
     struct { DWORD LowPart; DWORD HighPart; };
     struct { DWORD LowPart; DWORD HighPart; } u;
+#endif
     ULONGLONG QuadPart;
 } ULARGE_INTEGER, *PULARGE_INTEGER;
 

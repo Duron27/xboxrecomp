@@ -45,6 +45,10 @@ endif()
 message(STATUS "xboxrecomp: NV2A Vulkan back end on")
 
 add_library(xbox_nv2a_vk STATIC nv2a_vk.c nv2a_vk_shader.c)
+if(XSDK OR CMAKE_C_FLAGS MATCHES "NV2A_VPROG_PC_TEST")
+    # Xbox 360 (or a PC test build of it): each vertex program as a shader of its own (xost can't take the interpreter shader).
+    target_sources(xbox_nv2a_vk PRIVATE nv2a_vk_vprog.c)
+endif()
 target_include_directories(xbox_nv2a_vk
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)

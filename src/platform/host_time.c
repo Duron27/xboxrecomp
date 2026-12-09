@@ -66,6 +66,21 @@ uint64_t xbox_HostNowNs(void)
     }
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
     return (uint64_t)(((unsigned __int128)(((uint64_t)hi << 32) | lo) * mult) >> 32);
+#elif defined(__XSDK__)
+    /* Xenon timebase runs at exactly 49.875 MHz (3192 MHz / 64):
+     * 1e9 / 49875000 = 20 + 20/399 ns/tick. Avoids clock_gettime's 64-bit
+     * software divisions on hot GPU/JIT/kernel timer paths. */
+    uint32_t hi, lo, chk;
+    uint64_t ticks;
+    do {
+        __asm__ __volatile__("mftbu %0" : "=r"(hi));
+        __asm__ __volatile__("mftb %0" : "=r"(lo));
+        __asm__ __volatile__("mftbu %0" : "=r"(chk));
+    } while (hi != chk);
+    ticks = ((uint64_t)hi << 32) | lo;
+    return ticks * 20ull
+         + (uint64_t)hi * 215286566ull
+         + (((uint64_t)lo * 215286566ull) >> 32);
 #else
     struct timespec ts;
 
@@ -231,14 +246,27 @@ extern int32_t scePthreadGetprio(void *thread, int32_t *prio);
 extern int32_t scePthreadSetprio(void *thread, int32_t prio);
 #endif
 
-/* PS4: raise the calling thread above the guest and the GPU's busy
- * threads (all at the default FIFO 700): for threads that wake briefly and
- * that someone spins on -- the timer (ISRs, DPCs, vblanks) and the vblank
- * ack, whose late runs held XDK D3D's DPC in its PMC_INTR_0 loop for up to
- * 380 ms. Elsewhere nothing. */
+#if defined(__XSDK__)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xsdk/thread.h>
+#endif
+
+/* PS4 / 360: raise the calling thread above the guest and the GPU's busy
+ * threads: for threads that wake briefly and that someone spins on -- the
+ * timer (ISRs, DPCs, vblanks) and the vblank ack. Elsewhere nothing. */
 void xbox_HostThreadUrgent(const char *name)
 {
-#if defined(__ORBIS__)
+#if defined(__XSDK__)
+    /* Keep the 60 Hz vblank timer and its ack above normal priority-0 guest
+     * threads on hw 3 so software vblanks don't slip by 15-35 ms. Do not raise
+     * polling threads (pfb-ack). */
+    if (name && (!strcmp(name, "timer") || !strcmp(name, "vblank-ack"))) {
+        xsdk_thread_move(3);
+        xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 2, NULL);
+    }
+#elif defined(__ORBIS__)
     const char *e = getenv("RECOMP_PS4_TIMER_PRIO");
     int32_t want = e && *e ? (int32_t)atoi(e) : 300, was = -1, now = -1;
     void *self = scePthreadSelf();
@@ -295,19 +323,13 @@ void xbox_HostTimerThreadInit(void)
 #endif
 }
 
-#if defined(__XSDK__)
-#include <stdio.h>
-#include <stdlib.h>
-#include <xsdk/thread.h>
-#endif
-
 void xbox_HostThreadPlace(int role)
 {
 #if defined(__XSDK__)
-    /* Core 0 (hardware threads 0 and 1) for the guest alone: two busy
-     * threads on one core get about half each (xsdk docs/HARDWARE.md,
-     * milestone 26). */
-    static const uint32_t hw[4] = { 0, 2, 4, 5 };
+    /* Core 0 (hw 0,1): guest threads (main on 0, workers on 1).
+     * Core 1 (hw 2,3): GPU pushbuffer walker on 2, light services on 3.
+     * Core 2 (hw 4,5): Vulkan render backend on 4, audio on 5. */
+    static const uint32_t hw[5] = { 0, 2, 5, 3, 4 };
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_XSDK_PLACE");
@@ -344,11 +366,15 @@ void xbox_HostThreadPlace(int role)
         }
         if (count) {
             uint32_t i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
-            xsdk_thread_move(list[i % count]);
+            /* Keep list[0] dedicated to the main guest thread (i == 0) when
+             * more than one hardware thread is listed, so worker threads don't
+             * contend with the main thread on the same hw thread. */
+            uint32_t idx = (count > 1 && i > 0) ? 1u + ((i - 1u) % (count - 1u)) : (i % count);
+            xsdk_thread_move(list[idx]);
             return;
         }
     }
-    if (on && role >= 0 && role < 4)
+    if (on && role >= 0 && role < 5)
         xsdk_thread_move(hw[role]);
 #elif defined(__ORBIS__)
     /* RECOMP_GUEST_CPUS puts the title's threads on one core (the PS4 has

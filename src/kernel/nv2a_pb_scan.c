@@ -403,7 +403,7 @@ static volatile uint32_t *s_walk_get_reg;
 
 static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 {
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     extern void nv2a_pb_exec_idx16_burst(const uint32_t *src, uint32_t count);
     extern void nv2a_pb_exec_idx32_burst(const uint32_t *src, uint32_t count);
     static int s_pb_quiet = -1;
@@ -417,6 +417,13 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
             uint32_t end = (put > s_get && put <= PB_RAM_BYTES) ? put : PB_RAM_BYTES;
             uint32_t avail = (end - s_get) >> 2;
             uint32_t take = s_pend_left < avail ? s_pend_left : avail;
+#if defined(__XSDK__)
+            {   /* the 360's guest RAM is mapped a page at a time */
+                uint32_t page_left = (4096u - (s_get & 4095u)) >> 2;
+                if (take > page_left)
+                    take = page_left;
+            }
+#endif
             const uint32_t *src = (const uint32_t *)XBOX_VA8(0x80000000u | s_get);
             if (!take)
                 break;
@@ -440,7 +447,7 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
         uint32_t param = xbox_rd32((0x80000000u | s_get));
 
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
         if (!s_pb_quiet)
 #endif
             note(s_pend_subch, m);
@@ -453,7 +460,7 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
         s_pend_i++;
         s_pend_left--;
         (*words)++;
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
         /* GET moves word by word through a method's parameters, as the
          * NV2A's fetch pointer does. Held at the header, it told XDK D3D
          * the GPU had not reached words it had already read: D3D rewrote
@@ -500,7 +507,7 @@ static void pb_scan(uint32_t put_phys)
     while (s_get != put) {
         uint32_t at, target;
         uint32_t w;
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
         /* PUT as it is now, every command, as the DMA engine compares it:
          * a walk bound for the PUT it set out with ran past where XDK D3D
          * had moved PUT to and read memory it had not written yet. */

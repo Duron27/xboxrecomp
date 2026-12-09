@@ -740,15 +740,28 @@ static void strip_trailing_slash(char* s)
 static void mkdir_p(const char* path)
 {
     char tmp[MAX_PATH];
+#if defined(__XSDK__)
+    struct stat st;
+    size_t len = path ? strlen(path) : 0;
+#else
     size_t len = strlen(path);
+#endif
     if (len == 0 || len >= sizeof(tmp))
         return;
+#if defined(__XSDK__)
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+        return;
+#endif
     memcpy(tmp, path, len + 1);
 
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
+#if defined(__XSDK__)
+            if (stat(tmp, &st) != 0 && mkdir(tmp, 0755) != 0 && errno != EEXIST)
+#else
             if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+#endif
                 xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "mkdir %s: %s", tmp, strerror(errno));
             *p = '/';
         }
@@ -773,6 +786,13 @@ static void mkdir_p(const char* path)
  * disagreeing about a translated path is worse than the readdir. */
 static void fold_case(char *path, size_t keep)
 {
+#ifdef __XSDK__
+    /* Xbox 360 FATX is already case-insensitive; scanning every directory
+     * component with opendir/readdir on every file open is pure overhead. */
+    (void)path;
+    (void)keep;
+    return;
+#else
     char *comp = path + keep;
 
     while (*comp == '/')
@@ -831,6 +851,7 @@ static void fold_case(char *path, size_t keep)
         while (*comp == '/')
             comp++;
     }
+#endif
 }
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {

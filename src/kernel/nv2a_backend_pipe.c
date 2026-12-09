@@ -56,7 +56,11 @@ typedef struct PipeItem {
 /* Items live in one ring, freed in the order they were queued: a malloc
  * per draw (tens of KB with a vertex program's constants) was a system call
  * each way on the PS4, and that cost the GPU thread more than it saved. */
+#if defined(__XSDK__)
+#define PIPE_RING_BYTES ((uint64_t)8u << 20)
+#else
 #define PIPE_RING_BYTES ((uint64_t)32u << 20)
+#endif
 
 static const Nv2aBackend *s_real;
 static void (*s_real_present_sync)(void);
@@ -121,7 +125,7 @@ static void run_item(PipeItem *it)
     }
 }
 
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
 __thread int t_nv2a_pipe_worker;
 /* What the back end's thread is doing (sampled by wall clock, native_cpu.c):
  * 1 gather, 2 textures, 3 descriptors, 4 recording, 5 submit/sync, 6 setup. */
@@ -135,10 +139,8 @@ extern volatile int g_nv2a_gpu_state;
 static void *worker(void *arg)
 {
     (void)arg;
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     t_nv2a_pipe_worker = 1;
-#endif
-#if defined(__ORBIS__)
     xbox_HostThreadPlace(XBOX_THREAD_RENDER);   /* a core of its own */
 #endif
     for (;;) {
@@ -461,7 +463,7 @@ int nv2a_backend_pipe_enabled(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("RECOMP_GPU_PIPELINE");
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
         on = !(e && e[0] == '0');
 #else
         on = e && e[0] && e[0] != '0';

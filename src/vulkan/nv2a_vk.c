@@ -44,6 +44,12 @@
 #include "../d3d/d3d8_swizzle.h"
 
 #include "../kernel/xbox_va.h"
+#if defined(__XSDK__) && defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#endif
 
 #define VK_OK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
     fprintf(stderr, "[nv2a-vk] %s failed: %d (%s:%d)\n", #x, (int)r_, \
@@ -58,15 +64,22 @@
 #define MAX_PIPES     2048
 #define MAX_SETS      16384
 #define MAX_CMDS      64
+#if defined(__XSDK__)
+/* Xbox 360: each kick() ends the render pass, resolving 10 MB eDRAM color+depth
+ * to RAM and reloading it on the next draw. Keep a whole frame in one pass. */
+#define SEGMENT_DRAWS 4096
+#else
 #define SEGMENT_DRAWS 128
+#endif
 
 #if defined(__XSDK__)
-/* Xbox 360: vulkan4xenon's whole heap is 256 MB, surfaces and textures
- * included; a full ring syncs and starts over, so smaller ones only cost
- * syncs. */
-#define VBUF_BYTES    (16u << 20)
-#define UBUF_BYTES    (4u << 20)
-#define STAGE_BYTES   (16u << 20)
+/* Xbox 360: vulkan4xenon's physical GPU memory shares the console's 512 MB
+ * with the title, guest RAM and the JIT pool. Keep staging rings modest while
+ * giving V.ubuf enough headroom for dense scenes without mid-frame syncs. */
+#define VBUF_BYTES      (16u << 20)
+#define UBUF_BYTES      (8u << 20)
+#define STAGE_BYTES     (4u << 20)
+#define UP_STAGE_BYTES  (4u << 20)
 #else
 #define VBUF_BYTES    (96u << 20)
 #define UBUF_BYTES    (16u << 20)
@@ -127,15 +140,15 @@ typedef struct {
 static uint64_t hash_bytes(const uint8_t *p, size_t n);
 
 /* RECOMP_VK_STATS: where the back end's time goes, printed with its line */
-enum { VT_SUBMIT, VT_READBACK, VT_TEXHASH, VT_DECODE, VT_REFRESH, VT_DISPLAY, VT_FLUSHSYNC, VT_N };
+enum { VT_SUBMIT, VT_WAIT, VT_READBACK, VT_TEXHASH, VT_DECODE, VT_REFRESH, VT_DISPLAY, VT_FLUSHSYNC, VT_N };
 static double s_vt[VT_N];
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
 uint64_t xbox_HostNowNs(void);
 #endif
 static double vt_now(void)
 {
-#if defined(__ORBIS__)
-    return (double)xbox_HostNowNs() * 1e-9;   /* TSC: no system call */
+#if defined(__ORBIS__) || defined(__XSDK__)
+    return (double)xbox_HostNowNs() * 1e-9;   /* hardware timebase/TSC: no syscall */
 #endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -143,7 +156,7 @@ static double vt_now(void)
 }
 /* The state is the walker's (the wall split in the sampling profile): the
  * pipe's worker thread leaves it alone, or its time reads as the walker's. */
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
 extern __thread int t_nv2a_pipe_worker;
 #define VT0K(k) double vt0_ = vt_now(); int vst_ = g_nv2a_gpu_state; \
     if (!t_nv2a_pipe_worker) g_nv2a_gpu_state = 10 + (k)
@@ -195,6 +208,9 @@ typedef struct {
     uint32_t cube;              /* six layers, a cube view */
     uint32_t epoch;             /* the sync epoch the hash was checked in */
     uint32_t last_used;
+#if defined(__XSDK__)
+    uint32_t non_surf_gen;      /* matches V.surf_list_gen when known not to alias any surface */
+#endif
     VkImage img;
     VkDeviceMemory mem;
     VkImageView view;
@@ -219,6 +235,9 @@ typedef struct {
     uint32_t cull, front_cw;          /* VkCullModeFlags; SET_FRONT_FACE is CW */
     uint32_t dbg;                     /* s_vk_dbg bits (a live test switch) */
     uint32_t vsh;                     /* runs the vertex program (Nv2aVshBatch) */
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+    uint32_t vprog;                   /* its own shader: s_vprog index + 1 */
+#endif
     uint32_t vlayout;                 /* PS4 GPU fetch: s_vlayouts index + 1, 0 none */
 } PipeKey;
 
@@ -256,6 +275,9 @@ static struct {
     uint32_t epoch;
 
     Ring vbuf, ubuf, stage;
+#if defined(__XSDK__)
+    Ring up_stage;              /* MEMORY_TYPE_GPU (WC) for Xenos drawn_upload */
+#endif
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     VkDescriptorPool dpool;
@@ -272,6 +294,14 @@ static struct {
     float vsh_last_p0[4], vsh_last_p1[4];
     int vsh_last_valid;
     size_t vsh_last_size;           /* bytes of vsh_last in use: program or FFP block */
+#if defined(__XSDK__)
+    Nv2aVkUniforms un_last;
+    VkDeviceSize un_last_off;
+    uint32_t un_last_epoch;
+    int un_last_valid;
+    uint32_t ffp_k_last[7][4];
+    uint32_t surf_list_gen;
+#endif
     VkFormat zfmt;
 
     /* Render passes: [colour format index][has depth]. */
@@ -580,7 +610,7 @@ static uint8_t *ring_take(Ring *r, VkDeviceSize bytes, VkDeviceSize align,
 
 /* ---- commands and the sync -------------------------------------------- */
 
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
 /* Bumped wherever bound state may be lost: a new command buffer, a new
  * render pass, an attachment clear (the PS4 driver's clears draw, and leave
  * the next pipeline bind to restore its state). */
@@ -691,7 +721,7 @@ static void vk_report_clear(void)
     V.q_carry = 0;
 }
 
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
 extern volatile int g_nv2a_be_state;
 #define BE_STATE(x) (g_nv2a_be_state = (x))
 #else
@@ -888,8 +918,12 @@ static int sync(void)
     {
         VT0K(VT_SUBMIT);
         VK_OK(vkQueueSubmit(V.queue, 1, &si, V.fence));
-        VK_OK(vkWaitForFences(V.dev, 1, &V.fence, VK_TRUE, UINT64_MAX));
         VT_ADD(VT_SUBMIT);
+    }
+    {
+        VT0K(VT_WAIT);
+        VK_OK(vkWaitForFences(V.dev, 1, &V.fence, VK_TRUE, UINT64_MAX));
+        VT_ADD(VT_WAIT);
     }
     V.recording = 0;
     V.cur = 0;
@@ -935,6 +969,9 @@ static int sync(void)
     }
     VT_ADD(VT_READBACK);
     V.vbuf.used = V.ubuf.used = V.stage.used = 0;
+#if defined(__XSDK__)
+    V.up_stage.used = 0;
+#endif
     vkResetDescriptorPool(V.dev, V.dpool, 0);
 #if defined(__ORBIS__)
     {
@@ -1143,6 +1180,86 @@ static VkShaderModule make_module(const char *src, int stage)
     return m;
 }
 
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+/* ---- Vertex programs on the 360: a shader per program ------------------
+ *
+ * xost can't take the interpreter shader (nv2a_vk_vprog.c says why), so each
+ * distinct program is translated and compiled once, here, and kept: the
+ * executor asks first (vk_program_ok, from its thread), and a program that
+ * doesn't compile goes through the CPU interpreter instead; the draw finds
+ * the same entry for its pipeline. Entries are never removed. vulkan4xenon
+ * keeps what xost made on the disk, so a program compiles once per console. */
+#define VPROG_MAX 1024
+typedef struct {
+    uint64_t hash;
+    uint32_t n;
+    uint32_t (*words)[4];
+    VkShaderModule mod;               /* VK_NULL_HANDLE: it failed */
+} VProg;
+static VProg s_vprog[VPROG_MAX];
+static int s_nvprog;
+static int s_vprog_lock;
+static uint64_t hash_bytes(const uint8_t *p, size_t n);
+
+static void vprog_lock(void)
+{
+    while (__atomic_exchange_n(&s_vprog_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+
+static void vprog_unlock(void)
+{
+    __atomic_store_n(&s_vprog_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Its entry, compiled now if new; -1 if it can't run on the GPU. */
+static int vprog_index(const uint32_t (*prog)[4], uint32_t ninstr)
+{
+    static char glsl[96 * 1024];
+    uint32_t n = ninstr > 136 ? 136 : ninstr;
+    uint64_t h = hash_bytes((const uint8_t *)prog, (size_t)n * 16) ^ n;
+    int i, r = -1;
+
+    vprog_lock();
+    for (i = 0; i < s_nvprog; i++) {
+        if (s_vprog[i].hash == h && s_vprog[i].n == n && !memcmp(s_vprog[i].words, prog, (size_t)n * 16)) {
+            r = s_vprog[i].mod ? i : -1;
+            vprog_unlock();
+            return r;
+        }
+    }
+    if (s_nvprog < VPROG_MAX) {
+        VProg *e = &s_vprog[s_nvprog];
+        e->hash = h;
+        e->n = n;
+        e->words = malloc((size_t)n * 16);
+        e->mod = VK_NULL_HANDLE;
+        if (e->words) {
+            memcpy(e->words, prog, (size_t)n * 16);
+            if (nv2a_vk_vprog_glsl(prog, n, glsl, sizeof glsl) > 0)
+                e->mod = make_module(glsl, 0);
+            fprintf(stderr, "[nv2a-vk] vertex program %d (%u instructions): %s\n", s_nvprog, n,
+                    e->mod ? "on the GPU" : "on the CPU (its shader didn't compile)");
+            {
+                uint32_t k;     /* the words, to rebuild its GLSL off the console */
+                for (k = 0; k < n; k++)
+                    fprintf(stderr, "[nv2a-vk]   vp%d %u: %08X %08X %08X %08X\n", s_nvprog, k,
+                            prog[k][0], prog[k][1], prog[k][2], prog[k][3]);
+            }
+            r = e->mod ? s_nvprog : -1;
+            s_nvprog++;
+        }
+    }
+    vprog_unlock();
+    return r;
+}
+
+static int vk_program_ok(const uint32_t (*prog)[4], uint32_t ninstr)
+{
+    return vprog_index(prog, ninstr) >= 0;
+}
+#endif
+
 static int format_attachable(VkFormat f, VkFormatFeatureFlags need)
 {
     VkFormatProperties p;
@@ -1268,7 +1385,11 @@ static int init_device(void)
                                        | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)
      || !ring_init(&V.ubuf, UBUF_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
      || !ring_init(&V.stage, STAGE_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                                        | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+                                        | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+#if defined(__XSDK__)
+     || !ring_init(&V.up_stage, UP_STAGE_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+#endif
+       )
         return 0;
 
     memset(binds, 0, sizeof binds);
@@ -1348,12 +1469,36 @@ static int init_device(void)
     if (!V.rps[0][0])
         return 0;
 
+#if defined(__XSDK__)
+    {
+        /* Cache compiled Xenos shader microcode on disk so s_vs_ffp (32s cold)
+         * and Morrowind's vertex/combiner shaders load in milliseconds on
+         * subsequent boots and quick reboots. */
+        extern void v4x_set_shader_cache(const char *directory);
+        v4x_set_shader_cache("game:\\shadercache");
+    }
+#endif
     V.vs = make_module(nv2a_vk_vertex_source(), 0);
     if (!V.vs)
         return 0;
     /* RECOMP_VK_CPU_VSH=1: vertex programs on the CPU, as when the shader fails */
-    if (!getenv("RECOMP_VK_CPU_VSH") || atoi(getenv("RECOMP_VK_CPU_VSH")) == 0)
+    if (!getenv("RECOMP_VK_CPU_VSH") || atoi(getenv("RECOMP_VK_CPU_VSH")) == 0) {
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+        /* A shader per program (vprog_index); this one, MOV oPos, v0, only
+         * shows the path works (xost takes the translator's shaders). */
+        uint32_t probe[1][4] = { { 0 } };
+        int vp;
+        probe[0][1] = (1u << 21)            /* MAC MOV */
+                    | 0x1Bu;                /* src0 .xyzw, input v0 */
+        probe[0][2] = 2u << 26;             /* src0 from an input */
+        probe[0][3] = (15u << 12) | (1u << 11)   /* to an output, all of it: */
+                    | 1u;                   /* oPos (0), from the MAC; FINAL */
+        vp = vprog_index((const uint32_t (*)[4])probe, 1);
+        V.vs_prog = vp >= 0 ? s_vprog[vp].mod : VK_NULL_HANDLE;
+#else
         V.vs_prog = make_module(nv2a_vk_vertex_program_source(), 0);
+#endif
+    }
     if (!V.vs_prog)
         fprintf(stderr, "[nv2a-vk] vertex program shader failed: programs run on the CPU\n");
     /* RECOMP_VK_CPU_FFP=1: fixed function on the CPU, as when the shader fails */
@@ -1818,8 +1963,8 @@ static int surf_upload(Surf *s)
  * draw on top of it nor a texture read of it sees the old picture, and the
  * next write-back does not put the old picture over the CPU's. Checked
  * once per sync epoch. RECOMP_VK_SURF_REFRESH=0 turns it off. */
-#if defined(__ORBIS__)
-/* Frames shown (vk_flip): the PS4 checks surfaces once per frame. */
+#if defined(__ORBIS__) || defined(__XSDK__)
+/* Frames shown (vk_flip): check surfaces once per frame instead of every sync epoch. */
 static uint32_t s_vk_frames;
 #endif
 static void surf_refresh(Surf *s)
@@ -1831,7 +1976,7 @@ static void surf_refresh(Surf *s)
         const char *e = getenv("RECOMP_VK_SURF_REFRESH");
         on = !(e && strcmp(e, "0") == 0);
     }
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     /* Once per frame, not per sync epoch: an epoch ends at every fence
      * release, many a frame, and hashing each surface (1.2 MB for a 640x480
      * back buffer) that often was 31% of the GPU thread. A CPU write into a
@@ -1977,6 +2122,9 @@ static int get_surf(const Nv2aSurface *ns)
     end_pass();
     if (!surf_upload(s))
         return -1;
+#if defined(__XSDK__)
+    V.surf_list_gen++;
+#endif
     return i;
 }
 
@@ -2071,6 +2219,9 @@ static int get_zsurf(uint32_t va, uint32_t w, uint32_t h, uint32_t sc)
                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
                 | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     }
+#if defined(__XSDK__)
+    V.surf_list_gen++;
+#endif
     return i;
 }
 
@@ -2167,8 +2318,58 @@ static uint64_t hash_bytes_mul(const uint8_t *p, size_t n)
 static uint64_t hash_bytes_fl(const uint8_t *p, size_t n)
 {
     uint32_t a0 = (uint32_t)n, a1 = 0x9E3779B9u, a2 = 0x7F4A7C15u, a3 = 0x85EBCA6Bu;
-    uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, w[4];
+    uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
     size_t i = 0;
+#if defined(__XSDK__) && defined(__ALTIVEC__)
+    /* Align to 16 bytes for VMX vec_ld, then hash 128 bytes/iter across two
+     * independent 4-lane Fletcher vector accumulators with 1 KB dcbt prefetch. */
+    while (i < n && ((uintptr_t)(p + i) & 15u)) {
+        a0 += p[i++]; b0 += a0;
+    }
+    if (n - i >= 16) {
+        __vector unsigned int va0 = { a0, a1, a2, a3 };
+        __vector unsigned int vb0 = { b0, b1, b2, b3 };
+        __vector unsigned int va1 = { 0xC2B2AE35u, 0x27D4EB2Fu, 0x165667B1u, 0xD3A2646Cu };
+        __vector unsigned int vb1 = { 0, 0, 0, 0 };
+        uint32_t ta[4] __attribute__((aligned(16)));
+        uint32_t tb[4] __attribute__((aligned(16)));
+
+        for (; i + 128 <= n; i += 128) {
+            const unsigned int *q = (const unsigned int *)(p + i);
+            __builtin_prefetch(p + i + 1024);
+            __vector unsigned int w0 = vec_ld(0, q);
+            __vector unsigned int w1 = vec_ld(16, q);
+            __vector unsigned int w2 = vec_ld(32, q);
+            __vector unsigned int w3 = vec_ld(48, q);
+            va0 = vec_add(va0, w0); vb0 = vec_add(vb0, va0);
+            va1 = vec_add(va1, w1); vb1 = vec_add(vb1, va1);
+            va0 = vec_add(va0, w2); vb0 = vec_add(vb0, va0);
+            va1 = vec_add(va1, w3); vb1 = vec_add(vb1, va1);
+            __vector unsigned int w4 = vec_ld(64, q);
+            __vector unsigned int w5 = vec_ld(80, q);
+            __vector unsigned int w6 = vec_ld(96, q);
+            __vector unsigned int w7 = vec_ld(112, q);
+            va0 = vec_add(va0, w4); vb0 = vec_add(vb0, va0);
+            va1 = vec_add(va1, w5); vb1 = vec_add(vb1, va1);
+            va0 = vec_add(va0, w6); vb0 = vec_add(vb0, va0);
+            va1 = vec_add(va1, w7); vb1 = vec_add(vb1, va1);
+        }
+        for (; i + 16 <= n; i += 16) {
+            __vector unsigned int w = vec_ld(0, (const unsigned int *)(p + i));
+            va0 = vec_add(va0, w); vb0 = vec_add(vb0, va0);
+        }
+        va0 = vec_xor(va0, vec_rl(va1, (__vector unsigned int){ 5, 11, 17, 23 }));
+        vb0 = vec_add(vb0, vec_rl(vb1, (__vector unsigned int){ 7, 13, 19, 29 }));
+        vec_st(va0, 0, ta);
+        vec_st(vb0, 0, tb);
+        a0 = ta[0]; a1 = ta[1]; a2 = ta[2]; a3 = ta[3];
+        b0 = tb[0]; b1 = tb[1]; b2 = tb[2]; b3 = tb[3];
+    }
+    for (; i < n; i++) {
+        a0 += p[i]; b0 += a0;
+    }
+#else
+    uint32_t w[4];
     /* The Xenon is in order and its own prefetcher does little: a plain loop
      * waits out each 128-byte line's miss (~400 MB/s on 4 MB). dcbt 1 KB ahead. */
     for (; i + 128 <= n; i += 128) {
@@ -2192,6 +2393,7 @@ static uint64_t hash_bytes_fl(const uint8_t *p, size_t n)
     for (; i < n; i++) {
         a0 += p[i]; b0 += a0;
     }
+#endif
     return ((uint64_t)(a0 ^ (a1 << 7 | a1 >> 25) ^ (a2 << 13 | a2 >> 19) ^ (a3 << 21 | a3 >> 11)) << 32)
          ^ (uint64_t)(b0 + (b1 << 3 | b1 >> 29) + (b2 << 11 | b2 >> 21) + (b3 << 17 | b3 >> 15));
 }
@@ -2309,6 +2511,24 @@ static VkImageView surface_as_texture(const Nv2aTexture *t)
             c.extent.width = t->width * s->sc;
             c.extent.height = t->height * s->sc;
             c.extent.depth = 1;
+#if defined(__XSDK__)
+            /* vulkan4xenon runs vkCmdCopyImage on the CPU (full GPU idle wait +
+             * 80 MB/s uncached WC download + re-tile), while vkCmdBlitImage on
+             * 8-bit 2D images > 16x16 runs asynchronously on the Xenos GPU. */
+            if ((s->fmt == VK_FORMAT_B8G8R8A8_UNORM || s->fmt == VK_FORMAT_R8G8B8A8_UNORM)
+                && c.extent.width > 16 && c.extent.height > 16) {
+                VkImageBlit bl;
+                memset(&bl, 0, sizeof bl);
+                bl.srcSubresource.aspectMask = bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                bl.srcSubresource.layerCount = bl.dstSubresource.layerCount = 1;
+                bl.srcOffsets[1].x = bl.dstOffsets[1].x = (int32_t)c.extent.width;
+                bl.srcOffsets[1].y = bl.dstOffsets[1].y = (int32_t)c.extent.height;
+                bl.srcOffsets[1].z = bl.dstOffsets[1].z = 1;
+                vkCmdBlitImage(V.cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               s->copy_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &bl, VK_FILTER_NEAREST);
+            } else
+#endif
             vkCmdCopyImage(V.cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            s->copy_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
             barrier(s->img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2659,12 +2879,34 @@ static void tex_ht_rebuild(void)
 
 static VkImageView get_tex(const Nv2aTexture *t)
 {
-    uint32_t bytes = nv2a_backend_texture_bytes(t), i;
+    uint32_t bytes, i;
     uint32_t cube = t->cube ? 1u : 0u, layers = cube ? 6u : 1u;
-    uint32_t face = cube ? nv2a_backend_texture_face_bytes(t) : 0u;
+    uint32_t face;
     Tex *x = NULL;
     uint64_t h;
     uint32_t slot;
+
+#if defined(__XSDK__)
+    if (!t->width || !t->height || t->width > 4096 || t->height > 4096)
+        return V.white_view;
+    slot = tex_ht_hash(t->offset, t->width, t->height, t->color, t->palette, cube);
+    while (V.tex_ht[slot]) {
+        Tex *c = &V.texs[V.tex_ht[slot] - 1];
+        if (c->offset == t->offset && c->w == t->width && c->h == t->height
+            && c->pitch == t->pitch && c->color == t->color
+            && c->palette == t->palette && c->cube == cube) {
+            x = c;
+            break;
+        }
+        slot = (slot + 1u) & 4095u;
+    }
+    if (x && x->epoch == V.epoch && x->non_surf_gen && x->non_surf_gen == V.surf_list_gen) {
+        x->last_used = V.epoch;
+        return x->view;
+    }
+#endif
+    bytes = nv2a_backend_texture_bytes(t);
+    face = cube ? nv2a_backend_texture_face_bytes(t) : 0u;
 
     if (cube)
         bytes += face * 5u;
@@ -2679,6 +2921,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
         if (v)
             return v;
     }
+#if !defined(__XSDK__)
     slot = tex_ht_hash(t->offset, t->width, t->height, t->color, t->palette, cube);
     while (V.tex_ht[slot]) {
         Tex *c = &V.texs[V.tex_ht[slot] - 1];
@@ -2690,8 +2933,20 @@ static VkImageView get_tex(const Nv2aTexture *t)
         }
         slot = (slot + 1u) & 4095u;
     }
+#endif
     if (x && x->epoch == V.epoch) {
         x->last_used = V.epoch;
+#if defined(__XSDK__)
+        if (V.surf_list_gen) {
+            int si2, alias = 0;
+            for (si2 = 0; si2 < V.nsurfs && !alias; si2++)
+                if (V.surfs[si2].va == t->offset) alias = 1;
+            for (si2 = 0; si2 < V.nzsurfs && !alias; si2++)
+                if (V.zsurfs[si2].va == t->offset) alias = 1;
+            if (!alias)
+                x->non_surf_gen = V.surf_list_gen;
+        }
+#endif
         return x->view;
     }
     if (!flush_overlapping(t->offset, bytes))
@@ -2767,6 +3022,81 @@ static VkImageView get_tex(const Nv2aTexture *t)
                            : VK_IMAGE_LAYOUT_UNDEFINED;
         uint8_t le[6];                  /* layer i decoded as image bytes already */
 
+#if defined(__XSDK__)
+        VT0K(VT_DECODE);
+        end_pass();
+        /* Xenos hardware drawn_upload (vulkan4xenon command_buffer.c) takes
+         * 4 KB-aligned GPU write-combined buffers for 2D 32-bit textures whose
+         * width is a multiple of 32 and dimensions exceed 16 and fit in eDRAM. */
+        int use_gpu_up = (layers == 1 && x->w > 16 && x->h > 16
+                          && (x->w & 31u) == 0 && fn <= (1024u * 1024u));
+        Ring *up_ring = use_gpu_up ? &V.up_stage : &V.stage;
+        VkDeviceSize up_align = use_gpu_up ? 4096 : 256;
+        dst = ring_take(up_ring, n * 4, up_align, &off);
+        if (!dst) {
+            if (!sync() || !begin_cmd())
+                return V.white_view;
+            dst = ring_take(up_ring, n * 4, up_align, &off);
+            if (!dst)
+                return V.white_view;
+        }
+        for (i = 0; i < layers; i++) {
+            Nv2aTexture f = *t;
+            uint32_t *d = (uint32_t *)dst + i * fn;
+            f.offset = t->offset + i * face;
+            f.cube = 0;
+            le[i] = (uint8_t)nv2a_backend_decode_texture_le(&f, (uint8_t *)d);
+            if (le[i])
+                continue;
+            /* Never read back from write-combined GPU memory: decode + bswap32
+             * in cached scratch V.decode, then stream-copy into up_ring. */
+            if (use_gpu_up) {
+                if (V.decode_cap < fn) {
+                    uint32_t *nb = (uint32_t *)realloc(V.decode, fn * 4);
+                    if (!nb)
+                        return V.white_view;
+                    V.decode = nb;
+                    V.decode_cap = fn;
+                }
+                if (!nv2a_backend_decode_texture(&f, V.decode)) {
+                    size_t k;
+                    for (k = 0; k < fn; k++)
+                        d[k] = 0xFFFFFFFFu;
+                    continue;
+                }
+                {
+                    size_t k;
+                    for (k = 0; k < fn; k++)
+                        V.decode[k] = __builtin_bswap32(V.decode[k]);
+                }
+                memcpy(d, V.decode, fn * 4);
+            } else {
+                if (!nv2a_backend_decode_texture(&f, d)) {
+                    size_t k;
+                    for (k = 0; k < fn; k++)
+                        d[k] = 0xFFFFFFFFu;
+                    continue;
+                }
+                {
+                    size_t k;
+                    for (k = 0; k < fn; k++)
+                        d[k] = __builtin_bswap32(d[k]);
+                }
+            }
+        }
+        memset(&c, 0, sizeof c);
+        c.bufferOffset = off;
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        c.imageSubresource.layerCount = layers;
+        c.imageExtent.width = x->w;
+        c.imageExtent.height = x->h;
+        c.imageExtent.depth = 1;
+        barrier(x->img, VK_IMAGE_ASPECT_COLOR_BIT, from,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(V.cmd, up_ring->buf, x->img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+#else
         if (n > V.decode_cap) {
             free(V.decode);
             V.decode = (uint32_t *)malloc(n * 4);
@@ -2824,6 +3154,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
                 VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdCopyBufferToImage(V.cmd, V.stage.buf, x->img,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+#endif
         barrier(x->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_SHADER_READ_BIT);
@@ -3036,6 +3367,10 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     st[0].module = k->vsh == 2 ? V.vs_ffp : k->vsh ? V.vs_prog : V.vs;
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+    if (k->vsh == 1 && k->vprog)
+        st[0].module = s_vprog[k->vprog - 1].mod;
+#endif
     st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st[1].module = V.shaders[k->shader].mod;
@@ -3052,6 +3387,41 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
     }
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vb;
+#if defined(__XSDK__)
+    if (k->vsh == 2 && k->vlayout == 1) {
+        /* Compact FFP vertex (40 bytes): pos(vec4), nrm(vec3), bgra(ubyte4n), tc0(vec2).
+         * Unused FFP locations point at offset 0 (VERTEX rate) so stream_count == 1
+         * and vulkan4xenon stays on its plain() non-instanced fast path. */
+        static const uint32_t locs[10] = { 0, 1, 2, 3, 4, 5, 9, 10, 11, 12 };
+        static const VkFormat fmts[10] = {
+            VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_FORMAT_R32G32B32_SFLOAT,    VK_FORMAT_B8G8R8A8_UNORM,
+            VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_FORMAT_R32G32_SFLOAT,       VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT
+        };
+        static const uint32_t offs[10] = { 0, 0, 16, 28, 0, 0, 32, 0, 0, 0 };
+        vb.stride = 40;
+        nva = 10;
+        for (i = 0; i < 10; i++) {
+            va[i].location = locs[i];
+            va[i].binding = 0;
+            va[i].format = fmts[i];
+            va[i].offset = offs[i];
+        }
+    } else if (k->vsh == 2 && k->vlayout == 2) {
+        /* Full FFP vertex (160 bytes): 10 active vec4 slots packed contiguously. */
+        static const uint32_t locs[10] = { 0, 1, 2, 3, 4, 5, 9, 10, 11, 12 };
+        vb.stride = 160;
+        nva = 10;
+        for (i = 0; i < 10; i++) {
+            va[i].location = locs[i];
+            va[i].binding = 0;
+            va[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+            va[i].offset = (uint32_t)(i * 16);
+        }
+    }
+#endif
 #if defined(__ORBIS__)
     VkVertexInputBindingDescription gvb[16];
     if (k->vlayout) {
@@ -3201,8 +3571,25 @@ static void set_viewport(const Nv2aSurface *ns, const Surf *s)
     sc.extent.height = (y1 - (uint32_t)sc.offset.y) * s->sc;
     sc.offset.x *= (int32_t)s->sc;
     sc.offset.y *= (int32_t)s->sc;
+#if defined(__XSDK__)
+    {
+        static VkViewport last_vp;
+        static VkRect2D last_sc;
+        static uint32_t vp_gen;
+        if (vp_gen != s_bind_gen || memcmp(&last_vp, &vp, sizeof vp) != 0) {
+            vkCmdSetViewport(V.cmd, 0, 1, &vp);
+            last_vp = vp;
+        }
+        if (vp_gen != s_bind_gen || memcmp(&last_sc, &sc, sizeof sc) != 0) {
+            vkCmdSetScissor(V.cmd, 0, 1, &sc);
+            last_sc = sc;
+        }
+        vp_gen = s_bind_gen;
+    }
+#else
     vkCmdSetViewport(V.cmd, 0, 1, &vp);
     vkCmdSetScissor(V.cmd, 0, 1, &sc);
+#endif
 }
 
 /* Surface and depth images for a draw or clear, the render pass begun. */
@@ -3353,8 +3740,312 @@ static void drawdiag(void)
 }
 
 /* RECOMP_VK_STATS: where a draw's time goes on this thread (seconds). */
-static double s_dt_total, s_dt_desc, s_dt_pipe, s_dt_kick;
+static double s_dt_total, s_dt_desc, s_dt_pipe, s_dt_kick, s_dt_gather, s_dt_rec;
 static unsigned long long s_dt_n;
+#if defined(__XSDK__)
+static unsigned s_x360_vl_cnt[3]; /* 0=256B, 1=40B fast, 2=160B full */
+
+static inline uint32_t x360_le32u(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+}
+
+static inline int16_t x360_les16(const uint8_t *p)
+{
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return (int16_t)__builtin_bswap16(v);
+}
+
+static inline uint32_t x360_f32u(float f)
+{
+    uint32_t v;
+    memcpy(&v, &f, 4);
+    return v;
+}
+
+static inline uint32_t x360_attr_eb(const Nv2aAttr *a)
+{
+    if (!a->size) return 0;
+    switch (a->type) {
+    case 2: return a->size * 4u;
+    case 1: case 5: return a->size * 2u;
+    case 0: case 6: return 4u;
+    default: return a->size;
+    }
+}
+
+static const uint8_t *x360_attr_fast_base(const Nv2aGatherRec *g, const Nv2aAttr *a, uint32_t max_ix)
+{
+    uint32_t eb;
+    uint64_t span;
+    if (!a->size || !a->stride)
+        return NULL;
+    eb = x360_attr_eb(a);
+    span = (uint64_t)max_ix * a->stride + eb;
+    if (g->inline_active) {
+        if ((uint64_t)a->offset + span > (uint64_t)g->inline_count * 4u)
+            return NULL;
+        return (const uint8_t *)(g->data + g->nu) + a->offset;
+    }
+    if (!a->offset || span == 0 || span > 0x04000000ull)
+        return NULL;
+    {
+        uint32_t va0 = a->offset;
+        uint32_t va1 = va0 + (uint32_t)span;
+        if (va1 < va0)
+            return NULL;
+        if ((va0 >= 0x80000000u && va1 <= 0x84000000u)
+            || (va0 >= 0xF0000000u && va1 <= 0xF4000000u)
+            || (va0 >= 0x00010000u && va1 <= 0x04000000u)) {
+            const uint8_t *p0 = XBOX_VA8(va0);
+            const uint8_t *pe = XBOX_VA8(va1 - 1u);
+            if (p0 && pe && (size_t)(pe - p0) == (size_t)(va1 - 1u - va0))
+                return p0;
+        }
+    }
+    return NULL;
+}
+
+static const uint8_t *x360_attr_ptr_slow(const Nv2aGatherRec *g, const Nv2aAttr *a, uint32_t ix)
+{
+    uint32_t eb;
+    if (!a->size || !a->stride)
+        return NULL;
+    eb = x360_attr_eb(a);
+    if (g->inline_active) {
+        size_t at = (size_t)a->offset + (size_t)ix * a->stride;
+        if (at + eb > (size_t)g->inline_count * 4u)
+            return NULL;
+        return (const uint8_t *)(g->data + g->nu) + at;
+    } else {
+        uint64_t at = (uint64_t)a->offset + (uint64_t)ix * a->stride;
+        if (!a->offset || at > 0xFFFFFFFFull || !nv2a_backend_guest_span_ok((uint32_t)at, eb))
+            return NULL;
+        return XBOX_VA8((uint32_t)at);
+    }
+}
+
+static void x360_decode_vec4(const Nv2aAttr *a, const uint8_t *p, uint32_t out[4])
+{
+    uint32_t i;
+    out[0] = 0u; out[1] = 0u; out[2] = 0u; out[3] = 0x3F800000u;
+    if (!p) return;
+    switch (a->type) {
+    case 2:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = x360_le32u(p + i * 4);
+        break;
+    case 0:
+        out[0] = x360_f32u((float)p[2] * (1.0f / 255.0f));
+        out[1] = x360_f32u((float)p[1] * (1.0f / 255.0f));
+        out[2] = x360_f32u((float)p[0] * (1.0f / 255.0f));
+        out[3] = x360_f32u((float)p[3] * (1.0f / 255.0f));
+        break;
+    case 4:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = x360_f32u((float)p[i] * (1.0f / 255.0f));
+        break;
+    case 1:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = x360_f32u((float)x360_les16(p + i * 2) * (1.0f / 32767.0f));
+        break;
+    case 5:
+        for (i = 0; i < a->size && i < 4; i++)
+            out[i] = x360_f32u((float)x360_les16(p + i * 2));
+        break;
+    case 6: {
+        uint32_t v = x360_le32u(p);
+        out[0] = x360_f32u((float)((int32_t)(v << 21) >> 21) * (1.0f / 1023.0f));
+        out[1] = x360_f32u((float)((int32_t)(v << 10) >> 21) * (1.0f / 1023.0f));
+        out[2] = x360_f32u((float)((int32_t)v >> 22) * (1.0f / 511.0f));
+        break;
+    }
+    default: break;
+    }
+}
+
+/* Compact 40-byte FFP gather: pure uint32_t sequential WC writes (zero float
+ * pipeline / zero LHS stalls on Xenon PowerPC). */
+static void x360_gather_ffp_fast(const Nv2aGatherRec *g, uint32_t *dst)
+{
+    const uint32_t nu = g->nu;
+    const uint32_t *ixs = g->data;
+    const Nv2aAttr *a_pos = &g->attr[0];
+    const Nv2aAttr *a_nrm = &g->attr[2];
+    const Nv2aAttr *a_col = &g->attr[g->color_slot];
+    const Nv2aAttr *a_tc0 = &g->attr[g->tc0_slot];
+    int need_nrm = (g->ffp_need & (1u << 2)) != 0;
+    int has_nrm = need_nrm && a_nrm->size != 0 && a_nrm->stride != 0;
+    int has_col = a_col->size != 0 && a_col->stride != 0;
+    int has_tc0 = a_tc0->size != 0 && a_tc0->stride != 0;
+    uint32_t nrm_def[3] = { 0u, 0u, 0x3F800000u };
+    uint32_t max_ix = 0, u;
+    const uint8_t *b_pos, *b_nrm, *b_col, *b_tc0;
+
+    if (need_nrm && !a_nrm->size)
+        memcpy(nrm_def, g->imm[2], 12);
+    for (u = 0; u < nu; u++)
+        if (ixs[u] > max_ix) max_ix = ixs[u];
+    b_pos = x360_attr_fast_base(g, a_pos, max_ix);
+    b_nrm = has_nrm ? x360_attr_fast_base(g, a_nrm, max_ix) : NULL;
+    b_col = has_col ? x360_attr_fast_base(g, a_col, max_ix) : NULL;
+    b_tc0 = has_tc0 ? x360_attr_fast_base(g, a_tc0, max_ix) : NULL;
+
+    if (b_pos && a_pos->type == 2 && (a_pos->size == 3 || a_pos->size == 4)
+        && (!has_nrm || (b_nrm && a_nrm->type == 2 && a_nrm->size >= 3))
+        && (!has_col || (b_col && a_col->type == 0))
+        && (!has_tc0 || (b_tc0 && a_tc0->type == 2 && a_tc0->size == 2))) {
+        const uint32_t s_pos = a_pos->stride;
+        const uint32_t s_nrm = a_nrm->stride;
+        const uint32_t s_col = a_col->stride;
+        const uint32_t s_tc0 = a_tc0->stride;
+        const int pos4 = a_pos->size == 4;
+        const uint32_t nd0 = nrm_def[0], nd1 = nrm_def[1], nd2 = nrm_def[2];
+        for (u = 0; u < nu; u++, dst += 10) {
+            uint32_t ix = ixs[u];
+            const uint8_t *pp = b_pos + ix * s_pos;
+            dst[0] = x360_le32u(pp);
+            dst[1] = x360_le32u(pp + 4);
+            dst[2] = x360_le32u(pp + 8);
+            dst[3] = pos4 ? x360_le32u(pp + 12) : 0x3F800000u;
+            if (has_nrm) {
+                const uint8_t *pn = b_nrm + ix * s_nrm;
+                dst[4] = x360_le32u(pn);
+                dst[5] = x360_le32u(pn + 4);
+                dst[6] = x360_le32u(pn + 8);
+            } else {
+                dst[4] = nd0;
+                dst[5] = nd1;
+                dst[6] = nd2;
+            }
+            if (has_col) {
+                uint32_t bgra;
+                memcpy(&bgra, b_col + ix * s_col, 4);
+                dst[7] = bgra;
+            } else {
+                dst[7] = 0x000000FFu;           /* {0,0,0,255} -> (0,0,0,1) */
+            }
+            if (has_tc0) {
+                const uint8_t *pt = b_tc0 + ix * s_tc0;
+                dst[8] = x360_le32u(pt);
+                dst[9] = x360_le32u(pt + 4);
+            } else {
+                dst[8] = 0u;
+                dst[9] = 0u;
+            }
+        }
+        return;
+    }
+
+    for (u = 0; u < nu; u++, dst += 10) {
+        uint32_t ix = ixs[u], tmp[4];
+        const uint8_t *p;
+        p = b_pos ? b_pos + ix * a_pos->stride : x360_attr_ptr_slow(g, a_pos, ix);
+        x360_decode_vec4(a_pos, p, tmp);
+        dst[0] = tmp[0]; dst[1] = tmp[1]; dst[2] = tmp[2]; dst[3] = tmp[3];
+        if (has_nrm) {
+            p = b_nrm ? b_nrm + ix * a_nrm->stride : x360_attr_ptr_slow(g, a_nrm, ix);
+            x360_decode_vec4(a_nrm, p, tmp);
+            dst[4] = tmp[0]; dst[5] = tmp[1]; dst[6] = tmp[2];
+        } else {
+            dst[4] = nrm_def[0]; dst[5] = nrm_def[1]; dst[6] = nrm_def[2];
+        }
+        if (has_col) {
+            p = b_col ? b_col + ix * a_col->stride : x360_attr_ptr_slow(g, a_col, ix);
+            if (!p) {
+                dst[7] = 0x000000FFu;
+            } else if (a_col->type == 0) {
+                uint32_t bgra;
+                memcpy(&bgra, p, 4);
+                dst[7] = bgra;
+            } else {
+                uint8_t b0 = a_col->size >= 3 ? p[2] : 0;
+                uint8_t g0 = a_col->size >= 2 ? p[1] : 0;
+                uint8_t r0 = p[0];
+                uint8_t a0 = a_col->size >= 4 ? p[3] : 255;
+                dst[7] = ((uint32_t)b0 << 24) | ((uint32_t)g0 << 16) | ((uint32_t)r0 << 8) | a0;
+            }
+        } else {
+            dst[7] = 0x000000FFu;
+        }
+        if (has_tc0) {
+            p = b_tc0 ? b_tc0 + ix * a_tc0->stride : x360_attr_ptr_slow(g, a_tc0, ix);
+            x360_decode_vec4(a_tc0, p, tmp);
+            dst[8] = tmp[0]; dst[9] = tmp[1];
+        } else {
+            dst[8] = 0u; dst[9] = 0u;
+        }
+    }
+}
+
+/* Full 160-byte FFP gather: 10 active slots (0,1,2,3,4,5,9,10,11,12) packed
+ * contiguously with hoisted guest base pointers. */
+static void x360_gather_ffp_full(const Nv2aGatherRec *g, uint32_t *dst)
+{
+    static const int slots[10] = { 0, 1, 2, 3, 4, 5, 9, 10, 11, 12 };
+    const uint32_t nu = g->nu;
+    const uint32_t *ixs = g->data;
+    const Nv2aAttr *at[10];
+    const uint8_t *base[10];
+    int active[10];
+    uint32_t def[10][4];
+    uint32_t max_ix = 0, u;
+    int s;
+
+    for (u = 0; u < nu; u++)
+        if (ixs[u] > max_ix) max_ix = ixs[u];
+    for (s = 0; s < 10; s++) {
+        int sl = slots[s];
+        if (sl == 3) sl = g->color_slot;
+        else if (sl == 9) sl = g->tc0_slot;
+        at[s] = &g->attr[sl];
+        def[s][0] = 0u; def[s][1] = 0u; def[s][2] = 0u; def[s][3] = 0x3F800000u;
+        if (slots[s] == 2) {
+            def[s][2] = 0x3F800000u; def[s][3] = 0u;
+            if ((g->ffp_need & (1u << 2)) && !at[s]->size)
+                memcpy(def[s], g->imm[2], 16);
+        }
+        active[s] = at[s]->size != 0 && at[s]->stride != 0;
+        if (slots[s] == 1 && !(g->ffp_need & (1u << 1))) active[s] = 0;
+        if (slots[s] == 2 && !(g->ffp_need & (1u << 2))) active[s] = 0;
+        if (slots[s] == 4 && !(g->ffp_need & (1u << 4))) active[s] = 0;
+        if (slots[s] == 5 && !(g->ffp_need & (1u << 5))) active[s] = 0;
+        base[s] = active[s] ? x360_attr_fast_base(g, at[s], max_ix) : NULL;
+    }
+    for (u = 0; u < nu; u++, dst += 40) {
+        uint32_t ix = ixs[u];
+        for (s = 0; s < 10; s++) {
+            uint32_t *d = dst + s * 4;
+            if (!active[s]) {
+                d[0] = def[s][0]; d[1] = def[s][1]; d[2] = def[s][2]; d[3] = def[s][3];
+            } else if (base[s] && at[s]->type == 2) {
+                const uint8_t *p = base[s] + ix * at[s]->stride;
+                uint32_t sz = at[s]->size;
+                d[0] = x360_le32u(p);
+                d[1] = sz >= 2 ? x360_le32u(p + 4) : 0u;
+                d[2] = sz >= 3 ? x360_le32u(p + 8) : 0u;
+                d[3] = sz >= 4 ? x360_le32u(p + 12) : 0x3F800000u;
+            } else {
+                const uint8_t *p = base[s] ? base[s] + ix * at[s]->stride : x360_attr_ptr_slow(g, at[s], ix);
+                x360_decode_vec4(at[s], p, d);
+            }
+        }
+    }
+}
+
+static void x360_copy_indices16(void *dst, const uint32_t *src, uint32_t n)
+{
+    uint32_t *d32 = (uint32_t *)dst;
+    uint32_t k = 0;
+    for (; k + 1 < n; k += 2)
+        *d32++ = ((uint32_t)(uint16_t)src[k] << 16) | (uint32_t)(uint16_t)src[k + 1];
+    if (k < n)
+        *(uint16_t *)d32 = (uint16_t)src[k];
+}
+#endif
 static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b);
 static void vk_draw(const Nv2aSurface *ns, const Nv2aBatch *b)
 {
@@ -3389,8 +4080,35 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     uint32_t i, k, uoff32;
     const Nv2aVshBatch *vsh = V.vs_prog && (!b->vsh || !b->vsh->ffp_f || V.vs_ffp) ? b->vsh : NULL;
     int si, zi, st, has_rc = b->combiner && (b->full || vsh);
+#if defined(__XSDK__)
+    uint32_t x360_vl = 0, x360_vstride = 256;
+    int x360_idx16 = 0;
+    if (vsh) {
+        x360_idx16 = vsh->ninputs <= 65535u;
+        if (vsh->ffp_f && vsh->gather) {
+            const Nv2aGatherRec *g = (const Nv2aGatherRec *)vsh->gather;
+            int extra_tex = has_rc && (b->stage[1] || b->stage[2] || b->stage[3]);
+            if (g->ffp
+                && !(g->ffp_need & (1u << 1))
+                && !g->attr[4].size && !g->attr[5].size
+                && !extra_tex && !g->attr[10].size && !g->attr[11].size && !g->attr[12].size
+                && (!g->attr[g->tc0_slot].size || g->attr[g->tc0_slot].size <= 2)
+                && (!g->attr[g->color_slot].size || g->attr[g->color_slot].type == 0 || g->attr[g->color_slot].type == 4)) {
+                x360_vl = 1;
+                x360_vstride = 40;
+            } else if (g->ffp) {
+                x360_vl = 2;
+                x360_vstride = 160;
+            }
+        }
+    }
+    VkDeviceSize vbytes = vsh ? (VkDeviceSize)vsh->ninputs * x360_vstride
+                                + (VkDeviceSize)vsh->nindices * (x360_idx16 ? 2u : 4u) + 16
+                              : (VkDeviceSize)b->count * sizeof(GpuVert);
+#else
     VkDeviceSize vbytes = vsh ? (VkDeviceSize)vsh->ninputs * 256 + (VkDeviceSize)vsh->nindices * 4 + 16
                               : (VkDeviceSize)b->count * sizeof(GpuVert);
+#endif
     VkDeviceSize ioff = 0, vshoff = 0;
     uint32_t dyn[2];
 
@@ -3502,10 +4220,21 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
         sk.final1 = c->final1;
         sk.control = c->control;
         sk.stage_modes = c->stage_program;
+#if defined(__XSDK__)
+        {   /* only the stages the combiner runs */
+            uint32_t nst = c->control & 0xFu;
+            if (nst > 8) nst = 8;
+            for (i = 0; i < nst; i++) {
+                nv2a_rc_unpack(c->factor0[i], un.c0[i]);
+                nv2a_rc_unpack(c->factor1[i], un.c1[i]);
+            }
+        }
+#else
         for (i = 0; i < 8; i++) {
             nv2a_rc_unpack(c->factor0[i], un.c0[i]);
             nv2a_rc_unpack(c->factor1[i], un.c1[i]);
         }
+#endif
         nv2a_rc_unpack(c->final_c0, un.fc0);
         nv2a_rc_unpack(c->final_c1, un.fc1);
     } else {
@@ -3520,14 +4249,24 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
                     rs->control0);
     }
     if (has_rc) {
+#if defined(__XSDK__)
+        /* bump matrices and eye: only texture-shader modes past PASS_THROUGH read them */
+        uint32_t sm = sk.stage_modes;
+        int need_bump = ((sm & 0x1Fu) > 4u) || (((sm >> 5) & 0x1Fu) > 4u)
+                     || (((sm >> 10) & 0x1Fu) > 4u) || (((sm >> 15) & 0x1Fu) > 4u);
+#else
+        const int need_bump = 1;
+#endif
         sk.dot_mapping = rs->dot_mapping & 0xFFFu;
         sk.other_stage_input = rs->other_stage_input & 0x00310000u;
-        for (st = 0; st < 4; st++) {
-            memcpy(un.bump[st], rs->bump_mat[st], sizeof un.bump[st]);
-            un.bumpls[st][0] = rs->bump_scale[st];
-            un.bumpls[st][1] = rs->bump_offset[st];
+        if (need_bump) {
+            for (st = 0; st < 4; st++) {
+                memcpy(un.bump[st], rs->bump_mat[st], sizeof un.bump[st]);
+                un.bumpls[st][0] = rs->bump_scale[st];
+                un.bumpls[st][1] = rs->bump_offset[st];
+            }
+            memcpy(un.eye, rs->eye, sizeof rs->eye);
         }
-        memcpy(un.eye, rs->eye, sizeof rs->eye);
     }
     if (has_rc)
         for (st = 0; st < 4; st++)
@@ -3544,6 +4283,8 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     memset(&pk, 0, sizeof pk);
 #if defined(__ORBIS__)
     pk.vlayout = gf ? gf_layout : 0;
+#elif defined(__XSDK__)
+    pk.vlayout = x360_vl;
 #endif
     pk.shader = (uint32_t)get_shader(&sk);
     if ((int)pk.shader < 0)
@@ -3575,6 +4316,14 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     }
     pk.color_mask = rs->color_mask & 0x01010101u;
     pk.vsh = vsh ? (vsh->ffp_f ? 2u : 1u) : 0u;
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+    if (pk.vsh == 1) {
+        int vp = vprog_index(vsh->program, vsh->ninstr);
+        if (vp < 0)
+            return;           /* program_ok refused it before; not reached */
+        pk.vprog = (uint32_t)vp + 1;
+    }
+#endif
     if (zi >= 0) {
         pk.depth_test = rs->depth_test_enable;
         pk.depth_func = rs->depth_test_enable ? rs->depth_func : 0;
@@ -3634,27 +4383,71 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
             if (vsh->ffp_f) {
                 const Nv2aVkFfpUniforms *lf = (const Nv2aVkFfpUniforms *)(const void *)&V.vsh_last;
                 if (!memcmp(lf->p0, vsh_p0, 16) && !memcmp(lf->p1, vsh_p1, 16)
+#if defined(__XSDK__)
+                    && !memcmp(V.ffp_k_last, vsh->ffp_k, sizeof V.ffp_k_last)
+#else
                     && !memcmp(lf->k, vsh->ffp_k, sizeof lf->k)
+#endif
                     && !memcmp(lf->f, vsh->ffp_f, sizeof lf->f))
                     vsh_new = 0;
             } else {
                 const Nv2aVkVshUniforms *lv = (const Nv2aVkVshUniforms *)(const void *)&V.vsh_last;
                 if (!memcmp(lv->p0, vsh_p0, 16) && !memcmp(lv->p1, vsh_p1, 16)
+#if !defined(__XSDK__) && !defined(NV2A_VPROG_PC_TEST)   /* the 360's block holds no program */
                     && !memcmp(lv->prog, vsh->program, (size_t)ninstr * 16)
+#endif
                     && !memcmp(lv->c, vsh->constants, sizeof lv->c))
                     vsh_new = 0;
             }
         }
         if (vsh_new && !vsh_direct) {
             if (vsh->ffp_f) {
+#if defined(__XSDK__)
+                const uint32_t (*sk)[4] = vsh->ffp_k;
+                uint32_t hvc = (sk[1][1] & 8u) != 0u;
+                uint32_t cm = sk[0][2];
+                uint32_t mask = sk[0][1];
+                int st2, c2;
+                memcpy(fu.f, vsh->ffp_f, sizeof fu.f);
+                fu.k[0][0] = (float)sk[0][0];
+                fu.k[0][1] = (float)((sk[1][1] & 16u) != 0u);
+                fu.k[0][2] = (float)((sk[1][1] & 32u) != 0u);
+                fu.k[0][3] = (float)sk[0][3];
+                fu.k[1][0] = (float)sk[1][0];
+                fu.k[1][1] = (float)sk[1][1];
+                fu.k[1][2] = (float)sk[1][2];
+                fu.k[1][3] = (float)sk[1][3];
+                for (st2 = 0; st2 < 4; st2++)
+                    for (c2 = 0; c2 < 4; c2++)
+                        fu.k[2 + st2][c2] = (float)sk[2 + st2][c2];
+                for (c2 = 0; c2 < 4; c2++)
+                    fu.k[6][c2] = (float)sk[6][c2];
+                fu.k[7][0] = (float)(hvc && ((cm >> 2) & 3u) == 1u);
+                fu.k[7][1] = (float)(hvc && ((cm >> 4) & 3u) == 1u);
+                fu.k[7][2] = (float)(hvc && (cm & 3u) == 1u);
+                fu.k[7][3] = (float)hvc;
+                for (c2 = 0; c2 < 4; c2++) {
+                    fu.k[8][c2] = (float)((mask >> (2 * c2)) & 3u);
+                    fu.k[9][c2] = (float)((mask >> (8 + 2 * c2)) & 3u);
+                }
+                memcpy(V.ffp_k_last, vsh->ffp_k, sizeof V.ffp_k_last);
+#else
                 memcpy(fu.f, vsh->ffp_f, sizeof fu.f);
                 memcpy(fu.k, vsh->ffp_k, sizeof fu.k);
+#endif
                 memcpy(fu.p0, vsh_p0, 16);
                 memcpy(fu.p1, vsh_p1, 16);
                 vsrc = &fu;
             } else {
                 memcpy(vu.c, vsh->constants, sizeof vu.c);
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+                /* The 360's per-program shaders read c[192], p0, p1: the
+                 * block without the program, so p0/p1 sit in prog[0..1]. */
+                memcpy(vu.prog[0], vsh_p0, 16);
+                memcpy(vu.prog[1], vsh_p1, 16);
+#else
                 memcpy(vu.prog, vsh->program, (size_t)ninstr * 16);
+#endif
                 memcpy(vu.p0, vsh_p0, 16);
                 memcpy(vu.p1, vsh_p1, 16);
                 vsrc = &vu;
@@ -3667,6 +4460,47 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
 
     /* Vertices and uniforms; a full ring syncs and starts over. */
     gv = (GpuVert *)ring_take(&V.vbuf, vbytes, 16, &voff);
+#if defined(__XSDK__)
+    {
+        int un_new = 1;
+        if (V.un_last_valid && V.un_last_epoch == V.epoch
+            && !memcmp(&V.un_last, &un, sizeof un)) {
+            un_new = 0;
+            uoff = V.un_last_off;
+            um = (void *)1;
+        } else {
+            um = ring_take(&V.ubuf, sizeof un, V.props.limits.minUniformBufferOffsetAlignment, &uoff);
+        }
+        if (vsh_new)
+            vm = ring_take(&V.ubuf, vsz, V.props.limits.minUniformBufferOffsetAlignment, &vshoff);
+        if (!gv || !um || (vsh_new && !vm) || V.sets_used == MAX_SETS) {
+            if (!sync() || !begin_cmd())
+                return;
+            gv = (GpuVert *)ring_take(&V.vbuf, vbytes, 16, &voff);
+            un_new = 1;
+            um = ring_take(&V.ubuf, sizeof un,
+                           V.props.limits.minUniformBufferOffsetAlignment, &uoff);
+            if (vsh) {                     /* the sync started a new epoch */
+                vm = ring_take(&V.ubuf, vsz,
+                               V.props.limits.minUniformBufferOffsetAlignment, &vshoff);
+                if (!vm)
+                    return;
+            }
+            if (!gv || !um)
+                return;
+            /* The textures checked above are still this epoch's images. */
+            for (st = 0; st < 4; st++)
+                views[st] = tex[st] ? get_tex(tex[st]) : V.white_view;
+        }
+        if (un_new) {
+            memcpy(um, &un, sizeof un);
+            V.un_last = un;
+            V.un_last_off = uoff;
+            V.un_last_epoch = V.epoch;
+            V.un_last_valid = 1;
+        }
+    }
+#else
     um = ring_take(&V.ubuf, sizeof un, V.props.limits.minUniformBufferOffsetAlignment, &uoff);
     if (vsh_new)
         vm = ring_take(&V.ubuf, vsz, V.props.limits.minUniformBufferOffsetAlignment, &vshoff);
@@ -3689,6 +4523,7 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
             views[st] = tex[st] ? get_tex(tex[st]) : V.white_view;
     }
     memcpy(um, &un, sizeof un);
+#endif
     if (vsh) {
 #if defined(__ORBIS__)
         if (gf) {
@@ -3719,6 +4554,32 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
         } else
 #endif
         {
+            td_ = vt_now();
+#if defined(__XSDK__)
+            s_x360_vl_cnt[x360_vl]++;
+            if (x360_vl == 1) {
+                BE_STATE(1);
+                x360_gather_ffp_fast((const Nv2aGatherRec *)vsh->gather, (uint32_t *)(void *)gv);
+                BE_STATE(6);
+            } else if (x360_vl == 2) {
+                BE_STATE(1);
+                x360_gather_ffp_full((const Nv2aGatherRec *)vsh->gather, (uint32_t *)(void *)gv);
+                BE_STATE(6);
+            } else if (vsh->gather_fn) {
+                BE_STATE(1);
+                vsh->gather_fn(vsh->gather, (float (*)[16][4])(void *)gv);
+                BE_STATE(6);
+            } else {
+                memcpy(gv, vsh->inputs, (size_t)vsh->ninputs * 256);
+            }
+            ioff = voff + (VkDeviceSize)vsh->ninputs * x360_vstride;
+            if (x360_idx16)
+                x360_copy_indices16((uint8_t *)gv + (size_t)vsh->ninputs * x360_vstride,
+                                    vsh->indices, vsh->nindices);
+            else
+                memcpy((uint8_t *)gv + (size_t)vsh->ninputs * x360_vstride, vsh->indices,
+                       (size_t)vsh->nindices * 4);
+#else
             if (vsh->gather_fn) {
                 BE_STATE(1);
                 vsh->gather_fn(vsh->gather, (float (*)[16][4])(void *)gv);
@@ -3729,12 +4590,20 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
             ioff = voff + (VkDeviceSize)vsh->ninputs * 256;
             memcpy((uint8_t *)gv + (size_t)vsh->ninputs * 256, vsh->indices,
                    (size_t)vsh->nindices * 4);
+#endif
+            s_dt_gather += vt_now() - td_;
         }
         if (vm) {
             if (vsh_direct) {
                 Nv2aVkVshUniforms *dv = (Nv2aVkVshUniforms *)vm;
                 memcpy(dv->c, vsh->constants, sizeof dv->c);
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+                memcpy(dv->prog[0], vsh_p0, 16);       /* as above */
+                memcpy(dv->prog[1], vsh_p1, 16);
+                (void)vsh_ninstr;
+#else
                 memcpy(dv->prog, vsh->program, (size_t)vsh_ninstr * 16);
+#endif
                 memcpy(dv->p0, vsh_p0, 16);
                 memcpy(dv->p1, vsh_p1, 16);
                 V.vsh_last_prog_rev = vsh->prog_rev;
@@ -3801,7 +4670,7 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
 
     td_ = vt_now();
     BE_STATE(3);
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     /* Per-epoch descriptor set hash cache (2048 slots): every unique
      * (views[4], cviews[4], samps[4], vsz) is allocated and updated once per
      * epoch instead of once per draw. */
@@ -3882,7 +4751,7 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     w[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     w[3].pBufferInfo = &bi9;
     vkUpdateDescriptorSets(V.dev, 4, w, 0, NULL);
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     {
         DsEntry *e = &ds_ht[ds_slot];
         e->set = set;
@@ -3904,8 +4773,9 @@ have_set:
     s_dt_pipe += vt_now() - td_;
     if (!pipe)
         return;
-#if defined(__ORBIS__)
-    {   /* Rebinding the bound pipeline re-emits all its state on the PS4 */
+    td_ = vt_now();
+#if defined(__ORBIS__) || defined(__XSDK__)
+    {   /* Rebinding the bound pipeline re-emits all its state */
         static VkPipeline bound;
         static uint32_t bound_gen;
         if (pipe != bound || bound_gen != s_bind_gen) {
@@ -3918,6 +4788,37 @@ have_set:
     vkCmdBindPipeline(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
 #endif
     set_viewport(ns, &V.surfs[si]);
+#if defined(__XSDK__)
+    {
+        static uint32_t last_bc, last_cm, last_wm, last_sr, st_gen;
+        if (st_gen != s_bind_gen || last_bc != rs->blend_color) {
+            blend[0] = (float)((rs->blend_color >> 16) & 0xFF) / 255.0f;
+            blend[1] = (float)((rs->blend_color >> 8) & 0xFF) / 255.0f;
+            blend[2] = (float)(rs->blend_color & 0xFF) / 255.0f;
+            blend[3] = (float)(rs->blend_color >> 24) / 255.0f;
+            vkCmdSetBlendConstants(V.cmd, blend);
+            last_bc = rs->blend_color;
+        }
+        if (zi >= 0) {
+            uint32_t cm = rs->stencil_func_mask & 0xFF;
+            uint32_t wm = rs->stencil_write_mask & 0xFF;
+            uint32_t sr = rs->stencil_ref & 0xFF;
+            if (st_gen != s_bind_gen || last_cm != cm) {
+                vkCmdSetStencilCompareMask(V.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, cm);
+                last_cm = cm;
+            }
+            if (st_gen != s_bind_gen || last_wm != wm) {
+                vkCmdSetStencilWriteMask(V.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, wm);
+                last_wm = wm;
+            }
+            if (st_gen != s_bind_gen || last_sr != sr) {
+                vkCmdSetStencilReference(V.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, sr);
+                last_sr = sr;
+            }
+        }
+        st_gen = s_bind_gen;
+    }
+#else
     blend[0] = (float)((rs->blend_color >> 16) & 0xFF) / 255.0f;
     blend[1] = (float)((rs->blend_color >> 8) & 0xFF) / 255.0f;
     blend[2] = (float)(rs->blend_color & 0xFF) / 255.0f;
@@ -3931,6 +4832,7 @@ have_set:
         vkCmdSetStencilReference(V.cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
                                  rs->stencil_ref & 0xFF);
     }
+#endif
     uoff32 = (uint32_t)uoff;
     dyn[0] = uoff32;
     dyn[1] = (uint32_t)vshoff;            /* binding 9; 0 when unused */
@@ -3955,7 +4857,12 @@ have_set:
 #endif
     vkCmdBindVertexBuffers(V.cmd, 0, 1, &V.vbuf.buf, &voff);
     if (vsh)
+#if defined(__XSDK__)
+        vkCmdBindIndexBuffer(V.cmd, V.vbuf.buf, ioff,
+                             x360_idx16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+#else
         vkCmdBindIndexBuffer(V.cmd, V.vbuf.buf, ioff, VK_INDEX_TYPE_UINT32);
+#endif
     pc[0] = 2.0f / (float)V.surfs[si].w;
     pc[1] = 2.0f / (float)V.surfs[si].h;
     pc[2] = 1.0f / zmax_of(ns);
@@ -3965,7 +4872,19 @@ have_set:
             snap = getenv("RECOMP_VK_NO_SNAP") == NULL;
         pc[3] = snap ? 16.0f : 0.0f;          /* vertex shader: 1/16 px snap */
     }
+#if defined(__XSDK__)
+    {
+        static float last_pc[4];
+        static uint32_t pc_gen;
+        if (pc_gen != s_bind_gen || memcmp(last_pc, pc, sizeof pc) != 0) {
+            vkCmdPushConstants(V.cmd, V.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+            memcpy(last_pc, pc, sizeof pc);
+            pc_gen = s_bind_gen;
+        }
+    }
+#else
     vkCmdPushConstants(V.cmd, V.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pc, pc);
+#endif
     {
         int q = rs->zpass_enable && V.qpool && V.q_next < QUERY_POOL_SIZE && !V.q_reset;
         if (q)
@@ -3982,6 +4901,7 @@ have_set:
             V.q_next++;
         }
     }
+    s_dt_rec += vt_now() - td_;
     if (zi >= 0 && rs->depth_test_enable && rs->depth_write)
         V.zsurfs[zi].ver++;
     if (pk.color_mask) {
@@ -4014,7 +4934,7 @@ static void vk_present_sync(void)
      * how many ran long (the average hides a stutter) */
     static double tf, vprev[VT_N], worst, wv[VT_N];
     static uint64_t up_prev, wup;
-    static unsigned long100, long250;
+    static unsigned long100, long250, stall_rep;
     static unsigned s_hist[7];
 
     if (!V.ready)
@@ -4034,10 +4954,20 @@ static void vk_present_sync(void)
         if (dt > 0.500)
             fprintf(stderr, "[nv2a-vk] stall: %.0f ms between presents, ended at monotonic %.3f\n",
                     dt * 1e3, t);
-        if (dt > 0.250) {
-            extern void xbox_stall_report(double, double) __attribute__((weak));
-            if (long250++ < 3 && xbox_stall_report)
-                xbox_stall_report(tf, t);
+        if (dt > 0.250)
+            long250++;
+        {
+            static double stall_s = -1.0;
+            if (stall_s < 0.0) {
+                const char *se = getenv("RECOMP_STALL_MS");
+                int sms = se ? atoi(se) : 0;
+                stall_s = sms > 0 ? sms * 1e-3 : 0.250;
+            }
+            if (dt > stall_s) {
+                extern void xbox_stall_report(double, double) __attribute__((weak));
+                if (stall_rep++ < 3 && xbox_stall_report)
+                    xbox_stall_report(tf, t);
+            }
         }
         if (tf) {                      /* frame-interval histogram, ms */
             static const double edge[6] = { 0.020, 0.030, 0.036, 0.045, 0.060, 0.100 };
@@ -4056,28 +4986,45 @@ static void vk_present_sync(void)
     }
     if (stats && ++frames % 60 == 0) {
         double t = now_s();
-        fprintf(stderr, "[nv2a-vk] pacing: longest frame %.0f ms (%llu texture uploads; ms submit %.0f hash %.0f"
-                " decode %.0f surface hash %.0f display %.0f), frames over 100 ms %u, over 250 ms %u\n",
+        char sbuf[1024];
+        int sn = snprintf(sbuf, sizeof sbuf,
+                "[nv2a-vk] pacing: longest frame %.0f ms (%llu texture uploads; ms submit %.0f hash %.0f"
+                " decode %.0f surface hash %.0f display %.0f), frames over 100 ms %u, over 250 ms %u\n"
+                "[nv2a-vk] frame intervals: <20ms %u, 20-30 %u, 30-36 %u, 36-45 %u, 45-60 %u, 60-100 %u, >100 %u\n"
+                "[nv2a-vk] %u frames, %.1f fps: %llu draws %llu tris, %llu syncs, "
+                "%llu texture uploads, %llu surface copies, %llu MB read back, %d shaders %d pipelines\n"
+                "[nv2a-vk] draws in 60 frames: %llu, %.0f ms recording (%.1f us each): gather %.0f, descriptors %.0f, pass+pipeline %.0f, rec %.0f, kicks %.0f\n"
+                "[nv2a-vk] ms in 60 frames: submit %.0f, wait %.0f, readback copy %.0f, texture hash %.0f, "
+                "texture decode+stage %.0f, surface hash %.0f, display %.0f, syncs for texture reads %.0f\n"
+#if defined(__XSDK__)
+                "[nv2a-vk] x360 vlayout 60f: fast40 %u, full160 %u, vsh256 %u\n"
+#endif
+                ,
                 worst * 1e3, (unsigned long long)wup, wv[VT_SUBMIT] * 1e3, wv[VT_TEXHASH] * 1e3,
-                wv[VT_DECODE] * 1e3, wv[VT_REFRESH] * 1e3, wv[VT_DISPLAY] * 1e3, long100, long250);
-        fprintf(stderr, "[nv2a-vk] frame intervals: <20ms %u, 20-30 %u, 30-36 %u, 36-45 %u, 45-60 %u, 60-100 %u, >100 %u\n",
-                s_hist[0], s_hist[1], s_hist[2], s_hist[3], s_hist[4], s_hist[5], s_hist[6]);
-        memset(s_hist, 0, sizeof s_hist);
-        worst = 0;
-        long100 = long250 = 0;
-        fprintf(stderr, "[nv2a-vk] %u frames, %.1f fps: %llu draws %llu tris, %llu syncs, "
-                "%llu texture uploads, %llu surface copies, %llu MB read back, %d shaders %d pipelines\n",
+                wv[VT_DECODE] * 1e3, wv[VT_REFRESH] * 1e3, wv[VT_DISPLAY] * 1e3, long100, long250,
+                s_hist[0], s_hist[1], s_hist[2], s_hist[3], s_hist[4], s_hist[5], s_hist[6],
                 frames, 60.0 / (t - t0), (unsigned long long)V.draws, (unsigned long long)V.tris,
                 (unsigned long long)V.syncs, (unsigned long long)V.tex_uploads,
-                (unsigned long long)V.surf_copies, (unsigned long long)(V.readback_bytes >> 20), V.nshaders, V.npipes);
-        fprintf(stderr, "[nv2a-vk] draws in 60 frames: %llu, %.0f ms recording (%.1f us each): descriptors %.0f, pass+pipeline %.0f, kicks %.0f\n",
+                (unsigned long long)V.surf_copies, (unsigned long long)(V.readback_bytes >> 20), V.nshaders, V.npipes,
                 s_dt_n, s_dt_total * 1e3, s_dt_n ? s_dt_total * 1e6 / s_dt_n : 0.0,
-                s_dt_desc * 1e3, s_dt_pipe * 1e3, s_dt_kick * 1e3);
-        s_dt_total = s_dt_desc = s_dt_pipe = s_dt_kick = 0; s_dt_n = 0;
-        fprintf(stderr, "[nv2a-vk] ms in 60 frames: submit+wait %.0f, readback copy %.0f, texture hash %.0f, "
-                "texture decode+stage %.0f, surface hash %.0f, display %.0f, syncs for texture reads %.0f\n",
-                s_vt[VT_SUBMIT] * 1e3, s_vt[VT_READBACK] * 1e3, s_vt[VT_TEXHASH] * 1e3, s_vt[VT_DECODE] * 1e3,
-                s_vt[VT_REFRESH] * 1e3, s_vt[VT_DISPLAY] * 1e3, s_vt[VT_FLUSHSYNC] * 1e3);
+                s_dt_gather * 1e3, s_dt_desc * 1e3, s_dt_pipe * 1e3, s_dt_rec * 1e3, s_dt_kick * 1e3,
+                s_vt[VT_SUBMIT] * 1e3, s_vt[VT_WAIT] * 1e3, s_vt[VT_READBACK] * 1e3, s_vt[VT_TEXHASH] * 1e3,
+                s_vt[VT_DECODE] * 1e3, s_vt[VT_REFRESH] * 1e3, s_vt[VT_DISPLAY] * 1e3, s_vt[VT_FLUSHSYNC] * 1e3
+#if defined(__XSDK__)
+                , s_x360_vl_cnt[1], s_x360_vl_cnt[2], s_x360_vl_cnt[0]
+#endif
+                );
+        if (sn > 0) {
+            size_t len = (size_t)sn < sizeof sbuf ? (size_t)sn : sizeof sbuf - 1;
+            fwrite(sbuf, 1, len, stderr);
+        }
+        memset(s_hist, 0, sizeof s_hist);
+        worst = 0;
+        long100 = long250 = stall_rep = 0;
+        s_dt_total = s_dt_desc = s_dt_pipe = s_dt_kick = s_dt_gather = s_dt_rec = 0; s_dt_n = 0;
+#if defined(__XSDK__)
+        s_x360_vl_cnt[0] = s_x360_vl_cnt[1] = s_x360_vl_cnt[2] = 0;
+#endif
 #if defined(__ORBIS__)
         {
             int w;
@@ -4154,7 +5101,7 @@ static void surf_stats(void)
 
 static void vk_flip(void)
 {
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     s_vk_frames++;
 #endif
     surf_stats();
@@ -4309,6 +5256,9 @@ int nv2a_vk_register(void)
         return 0;
     s_vk_backend.gpu_vertex_programs = V.vs_prog != VK_NULL_HANDLE;
     s_vk_backend.gpu_ffp = V.vs_ffp != VK_NULL_HANDLE;
+#if defined(__XSDK__) || defined(NV2A_VPROG_PC_TEST)
+    s_vk_backend.program_ok = vk_program_ok;
+#endif
     nv2a_backend_register_with_present_sync(&s_vk_backend, vk_present_sync);
     nv2a_backend_set_full_only(1);
     return 1;
@@ -4687,6 +5637,7 @@ int nv2a_vk_display_surface(uint32_t va, uint32_t pitch, uint32_t w, uint32_t h)
 static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp);
 
 #if defined(__XSDK__) || defined(__ORBIS__)
+static int s_disp_inflight;
 /* xsdk's _exit closes the presenter, the display and the GPU from whichever
  * thread exits; a frame being presented meanwhile asserts in
  * xsdk_present_begin, and that abort's second _exit froze the console (off
@@ -4708,6 +5659,12 @@ void nv2a_vk_display_stop(void)
 {
     while (__atomic_exchange_n(&s_disp_busy, 1, __ATOMIC_ACQUIRE))
         ;                               /* held until the title ends */
+#if defined(__XSDK__)
+    if (s_disp_inflight && V.dev && D.fence) {
+        vkWaitForFences(V.dev, 1, &D.fence, VK_TRUE, UINT64_MAX);
+        s_disp_inflight = 0;
+    }
+#endif
 }
 #else
 static int display_frame(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp)
@@ -4719,9 +5676,6 @@ void nv2a_vk_display_stop(void)
 }
 #endif
 
-#if defined(__ORBIS__)
-static int s_disp_inflight;
-#endif
 static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint32_t h, uint32_t bpp)
 {
     uint32_t idx, i;
@@ -4742,7 +5696,7 @@ static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint
         return 0;
     if (!D.ready && !disp_init())
         return 0;
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     /* The last frame's display work, waited for here, before its upload
      * buffer and command buffer are reused, rather than right after its
      * present (and before disp_source may remake them): the walker runs on while the GPU shows it (15% of its time). */
@@ -4886,7 +5840,7 @@ static int display_frame_now(const uint8_t *px, const Surf *gs, uint32_t w, uint
     pi.pImageIndices = &idx;
     vkQueuePresentKHR(V.queue, &pi);
     /* The upload buffer and command buffer are reused next frame. */
-#if defined(__ORBIS__)
+#if defined(__ORBIS__) || defined(__XSDK__)
     s_disp_inflight = 1;
 #else
     vkWaitForFences(V.dev, 1, &D.fence, VK_TRUE, UINT64_MAX);
