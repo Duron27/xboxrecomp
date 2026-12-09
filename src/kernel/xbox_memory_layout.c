@@ -153,6 +153,14 @@ static void span_release_for(void *addr, size_t size)
 #endif
 }
 static void *g_tiled_view = NULL;
+static size_t g_tiled_view_size;
+
+int xbox_TiledRangeMapped(uint32_t va, uint32_t bytes)
+{
+    return g_tiled_view && va >= XBOX_TILED_BASE
+        && (uint64_t)va + bytes <= (uint64_t)XBOX_TILED_BASE + g_tiled_view_size;
+}
+
 
 /* Contiguous / physical memory window (see MemoryLayoutInit).
  * XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE come from kernel.h - the bridges need
@@ -4118,6 +4126,7 @@ table_mapped:
          */
         if (tiled_size > XBOX_CONTIG_SIZE)
             tiled_size = XBOX_CONTIG_SIZE;
+        g_tiled_view_size = tiled_size;
 #ifdef XBOX_GUEST_TABLE
         (void)tiled_native;
         g_tiled_view = g_contig_memory;

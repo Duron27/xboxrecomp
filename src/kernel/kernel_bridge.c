@@ -128,6 +128,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
     if (va >= XBOX_CONTIG_BASE
         && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
         return 1;
+#if defined(__linux__) || defined(__ORBIS__)
+    /* The tiled / write-combined aperture: the contiguous window seen at
+     * 0xF0000000. XIII reads its intro movie straight into a buffer there,
+     * and refusing it put up the "problem with the disc" screen. */
+    if (xbox_TiledRangeMapped(va, bytes))
+        return 1;
+#endif
     /* RECOMP_EXT_VMA: memory above the RAM mirrors is guest memory where the
      * title committed it. Conker reads its first file into such a buffer, and
      * refusing it there put up the game's disc-error screen. */
@@ -6558,12 +6565,29 @@ static void bridge_dispatch_exception(uint32_t record)
     uint32_t reg = xbox_rd32(XBOX_FS_BASE);
     uint32_t prev = 0;
     int guard;
+#if defined(__linux__) || defined(__ORBIS__)
+    uint32_t dreg;
+#endif
 
     /* A CONTEXT and a dispatcher-context word below the caller. */
     g_esp = (g_esp - XBOX_CONTEXT_SIZE - 16) & ~0xFu;
     ctx = g_esp;
     disp = ctx + XBOX_CONTEXT_SIZE;
     memset(XBOX_TO_NATIVE(ctx), 0, XBOX_CONTEXT_SIZE + 16);
+#if defined(__linux__) || defined(__ORBIS__)
+    /* The dispatcher's own registration, which the kernel links on top of
+     * the chain while a handler runs (RtlpExecuteHandlerForException).
+     * MSVC's catch code depends on it: _UnwindNestedFrames saves fs:[0],
+     * unwinds to the catching frame and links the saved record back on top
+     * (saved->Next = fs:[0]; fs:[0] = saved). Without ours the saved record
+     * was the catching frame itself, which then pointed at itself, and the
+     * next throw from inside the catch block (XIII's, at its first missing
+     * save file) found a broken chain and no handler. Its handler is 0, so
+     * both walkers here step over it, as NT's nested-exception handler
+     * hands the search on. */
+    g_esp -= 8;
+    dreg = g_esp;
+#endif
     xbox_wr32(ctx + 0x00, 0x10007u);           /* CONTROL|INTEGER|SEGMENTS */
     xbox_wr32(ctx + 0x9C, g_edi);
     xbox_wr32(ctx + 0xA0, g_esi);
@@ -6595,9 +6619,19 @@ static void bridge_dispatch_exception(uint32_t record)
             g_esp -= 4; xbox_wr32(g_esp, reg);
             g_esp -= 4; xbox_wr32(g_esp, record);
             g_esp -= 4; xbox_wr32(g_esp, 0);   /* return address */
+#if defined(__linux__) || defined(__ORBIS__)
+            xbox_wr32(dreg, xbox_rd32(XBOX_FS_BASE));
+            xbox_wr32(dreg + 4, 0);
+            xbox_wr32(XBOX_FS_BASE, dreg);
+#endif
             took = xbox_GuestCpuEnterCallback();
             fn();
             xbox_GuestCpuLeaveCallback(took);
+#if defined(__linux__) || defined(__ORBIS__)
+            /* Off again: what it points at now, if a handler relinked it. */
+            if (xbox_rd32(XBOX_FS_BASE) == dreg)
+                xbox_wr32(XBOX_FS_BASE, xbox_rd32(dreg));
+#endif
             g_esp += 16;
             if (g_eax == 0) {                      /* ExceptionContinueExecution */
                 g_esp = esp0;

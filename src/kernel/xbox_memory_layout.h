@@ -471,6 +471,9 @@ int xbox_MemoryLayoutIsNative(void);
 /* Whether xbox_MemoryLayoutInit has mapped guest memory. Not the same as
  * xbox_GetMemoryBase() != NULL, which is NULL natively (guest 0 = host 0). */
 int xbox_MemoryLayoutReady(void);
+/* 1 when [va, va+bytes) lies in the tiled / write-combined aperture at
+ * 0xF0000000 and that aperture is mapped (a view of the contiguous window). */
+int xbox_TiledRangeMapped(uint32_t va, uint32_t bytes);
 #define XBOX_FS_BASE        g_fs_base
 
 #define XBOX_STACK_BASE     g_xbox_stack_base
