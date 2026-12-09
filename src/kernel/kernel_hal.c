@@ -46,7 +46,7 @@ static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
 /* The current IRQL, where guest code reads it: KPCR.Irql, fs:[0x24].
  *
  * The XDK does not always ask the kernel. DirectSound's lock
- * (sub_002F4175 in Burnout 3) reads fs:[0x24] directly and skips its
+ * (sub_002F4175 in one title) reads fs:[0x24] directly and skips its
  * critical section at raised IRQL, because a DPC must never block. Nothing
  * wrote that byte, so it read 0 everywhere: DirectSound's DPC took the
  * critical section, blocked against the thread that held it, and the title
@@ -1485,7 +1485,7 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
          *
          * D3D keys its display-mode table on all three: the row flags carry
          * the pack in 0x000000FF, the standard in 0x0000FF00 and the refresh
-         * in 0x00C00000 (Half-Life 2's 640x480 60Hz row is 0x00480104).
+         * in 0x00C00000 (one title's 640x480 60Hz row is 0x00480104).
          * Returning the pack alone left the standard as 0, which matches no
          * row, so the mode scan ran off the end of the table and device
          * creation failed with E_FAIL.
@@ -1793,7 +1793,7 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
  *
  * Xbox's QueryPerformanceCounter is a bare `rdtsc`, and its
  * QueryPerformanceFrequency returns the CPU clock as a constant the title
- * compiles in: Half-Life 2's is 0x2BB5C755 (733,333,333 Hz) at 0x0059C6C7.
+ * compiles in: one title's is 0x2BB5C755 (733,333,333 Hz) at 0x0059C6C7.
  * So a frame timer computes seconds as counter / 733333333.
  *
  * Returning the host's own TSC would make that division wrong by the ratio of
@@ -1844,7 +1844,7 @@ uint64_t xbox_ReadTimeStampCounter(void)
  * D3DDevice_GetDisplayFieldStatus reports D3DFIELD_ODD while that is set.
  * Interlaced output alternates fields every vblank, so the pin follows the
  * parity of the vblank count. A constant answer says "odd field" for ever,
- * and the XDK's XMV player only starts its clock on an even one: Burnout 3's
+ * and the XDK's XMV player only starts its clock on an even one: one title's
  * EA intro waited on its loading screen indefinitely.
  *
  * The count is xbox_VblankCount, the one vblank count, bumped once per tick

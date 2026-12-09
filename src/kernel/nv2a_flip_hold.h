@@ -87,7 +87,7 @@ void xbox_FlipHoldCancel(XboxFlipHold *h, uint64_t now_ns);
  * then the caller does not bump it. Never the title's before the first bump
  * has seeded last_written.
  *
- * One move is not enough. Burnout 3's counter moves once on its own at boot
+ * One move is not enough. One title's counter moves once on its own at boot
  * (3 after the toolkit's 2) and never again; taken as the title's there, it
  * was left alone, and the title waited on it at its first movie for good.
  * Nor is a slow trickle: something writing the counter once a second would

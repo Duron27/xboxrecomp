@@ -498,7 +498,7 @@ static int guest_ok(uint32_t va, uint32_t bytes)
  * are the same bytes. Here the window is separate storage, so a physical
  * address a driver took from MmGetPhysicalAddress names nothing it wrote.
  *
- * Burnout 3's XPP does exactly that: it builds its descriptors in
+ * One title's XPP does exactly that: it builds its descriptors in
  * MmAllocateContiguousMemory at 0x825B50C0, converts, and writes 0x025B50C0.
  * Read as RAM, every ED came back all zeroes, the controller saw an empty
  * list, and enumeration waited forever for a transfer that never moved.
@@ -511,7 +511,7 @@ static int guest_ok(uint32_t va, uint32_t bytes)
  * returned, and its bytes live in the window.
  *
  * Except inside the loaded image. A driver also points transfers at its own
- * statics -- Burnout 3's first GET_DESCRIPTOR reads into 0x0041A904, in .data
+ * statics -- one title's first GET_DESCRIPTOR reads into 0x0041A904, in .data
  * -- and MmGetPhysicalAddress passes those through unchanged. A real kernel
  * never hands out contiguous memory that overlaps the image, so an address
  * inside it is the image. Sending that one to the window delivered the
@@ -665,7 +665,7 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
          * the control pipe's ends a control transfer. A rumble packet on
          * endpoint 2 used to clear the pending setup too, so a force-feedback
          * write landing between a control request's stages broke that
-         * request; Burnout 3 starts its engine-rev rumble on the Crash
+         * request; one title starts its engine-rev rumble on the Crash
          * countdown and then paused with the pad unresponsive. */
         moved = len;
         /* Rumble: an XID output report -- 00 06, left motor, right motor
@@ -1233,7 +1233,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * The lists used to publish one after another, so the control list
          * wrote HccaDoneHead straight over what the periodic list had just
          * put there. That stayed invisible until a title used both at once:
-         * Burnout 3 sends its pad a rumble report (SET_REPORT, 21 09) on the
+         * one title sends its pad a rumble report (SET_REPORT, 21 09) on the
          * control pipe every frame once its menus are up, the input report
          * completing in the same pass was lost, and the driver -- which
          * re-arms the interrupt endpoint from that completion -- stopped

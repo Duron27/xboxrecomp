@@ -31,7 +31,7 @@ static volatile unsigned char s_key_down[256];
 
 #if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
 /* Desktop: a tap reads as held for at least KEY_TAP_MS. The pad is polled,
- * and a title polling slower than a quick key tap (Conker: Live & Reloaded
+ * and a title polling slower than a quick key tap (one title
  * at its frame rate) saw the key up at every poll and never the press; a
  * controller button is never let go that fast. RECOMP_KEY_TAP_MS changes
  * it, 0 off. */

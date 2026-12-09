@@ -338,7 +338,7 @@ void xbox_HostThreadPlace(int role)
     /* RECOMP_XSDK_GUEST_HW=0,3,1: the title's threads go round these
      * hardware threads in creation order instead of all on 0. Guest code
      * still runs one thread at a time (the JIT lock, interp_cpu.c), but a
-     * thread's kernel calls run outside it: Morrowind's loader shared
+     * thread's kernel calls run outside it: one title's loader shared
      * thread 0 with a thread freeing a huge array (a million heap-lock
      * kernel calls a second) and crawled. */
     if (on && role == XBOX_THREAD_GUEST) {

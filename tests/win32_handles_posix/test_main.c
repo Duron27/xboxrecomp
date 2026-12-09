@@ -235,7 +235,7 @@ int main(void)
      *
      * Now that a HANDLE is a table index, an unknown one resolves to NULL
      * rather than to a garbage pointer -- so every caller that used to get
-     * away with `(w32_object *)h` has to check. Burnout 3 found the one that
+     * away with `(w32_object *)h` has to check. One title found the one that
      * did not: NtDuplicateObject on a stale handle reached
      * InterlockedIncrement(&o->refcount) with o == NULL and faulted at
      * address 0x4, refcount being the second field.

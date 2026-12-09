@@ -7,7 +7,7 @@
  * the runtime plays that file -- so the video appears where the game puts it
  * rather than being replayed on a timer.
  *
- * Lifted from burnout3's player, with its boot-sequence state machine and menu
+ * Lifted from the single-title runtime's player, with its boot-sequence state machine and menu
  * dependencies removed: those are title logic, and this is the decoder.
  *
  * The pump in xbox_VideoPlayRun() owns its window, its D3D8 device and its

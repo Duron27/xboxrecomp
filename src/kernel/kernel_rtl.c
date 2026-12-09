@@ -172,7 +172,7 @@ ULONG __stdcall xbox_RtlCompareMemoryUlong(PVOID Source, ULONG Length, ULONG Pat
  * locks the title takes to keep them apart did nothing.
  *
  * The failure that produced is worth describing, because it looks like
- * anything but a lock. Half-Life 2's level load faulted intermittently -- four
+ * anything but a lock. One title's level load faulted intermittently -- four
  * runs, three different functions, one clean -- and any attempt to observe it
  * made it disappear, including two plain stores to globals. Registers held
  * fragments of strings where pointers belonged, which is what a half-updated
@@ -608,7 +608,7 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
  * preempts the thread that let go before that thread can take the lock
  * again. On a host with many cores the releasing thread runs straight on,
  * and a title that holds a lock across each frame and re-takes it at once
- * starves whoever waits: Simpsons Hit & Run's main thread renders its legal
+ * starves whoever waits: one title's main thread renders its legal
  * screen at 600 fps holding the lock its loader needs, and loading crawled
  * at a file every few seconds. So the last Leave of a lock with a waiter
  * yields until a waiter has taken it, as the preemption would have, or a
@@ -643,7 +643,7 @@ static void cs_handoff_wait(XBOX_CS_SLOT* slot, LONG gen)
  * SuspendThread waits until it is zero: on the one-CPU console the suspender
  * is the running thread, so its target is never caught the instant after it
  * took a lock, but our host threads run in parallel and the target parked on
- * return from RtlEnterCriticalSection holding the lock. Crash Nitro Kart:
+ * return from RtlEnterCriticalSection holding the lock. One title:
  * a new CRI thread parked holding XAPI's thread-notify lock and the next
  * thread to start blocked on it for good. RECOMP_SUSPEND_CS=0 reverts. */
 static __thread int t_cs_held;

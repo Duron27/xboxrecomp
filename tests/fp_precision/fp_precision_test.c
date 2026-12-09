@@ -4,7 +4,7 @@
 #include <stdio.h>
 #define CHECK(x) do { if(!(x)) { fprintf(stderr,"FAIL line %d\n",__LINE__); return 1; } } while(0)
 int main(void) {
-    /* The Burnout 3 case: 96 * (float)(1/255) must equal its float-stored copy. */
+    /* The one title case: 96 * (float)(1/255) must equal its float-stored copy. */
     double v = 96.0 * (double)(1.0f / 255.0f);
     CHECK(recomp_fp_round24(v) == (double)(float)v);
     CHECK(v != (double)(float)v);           /* ...which double precision is not */

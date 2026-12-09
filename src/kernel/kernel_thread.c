@@ -436,12 +436,12 @@ NTSTATUS __stdcall xbox_NtResumeThread(
  * Worker stack slices + game-thread tracking (host-tick-driven titles)
  * ================================================================
  *
- * Ported from the Burnout 3 fork as the runtimes reunite. A host-driven title
+ * Ported from an earlier single-title fork as the runtimes reunite. A host-driven title
  * returns from its entry after spawning an init thread and expects the host's
  * own thread to drive the per-frame tick; to call recompiled code from there it
  * needs a guest stack, which a worker slice provides. Additive: a default-model
- * title never calls any of this, so it is inert for Halo, Crimson Skies, etc.
- * See docs/technical/burnout3-reunification.md and XBOX_WORKER_STACK_* in
+ * title never calls any of this, so it is inert for most titles.
+ * See docs/technical/runtime-reunification.md and XBOX_WORKER_STACK_* in
  * xbox_memory_layout.h.
  */
 
@@ -539,7 +539,7 @@ void xbox_GuestThreadPin(const char *role)
 #ifdef __XSDK__
     /* The 360 has no affinity masks here: a title's worker thread, made by
      * CreateThread, was left where service threads go (hardware thread 5,
-     * beside the timer, the GPU acks, audio and USB) -- Morrowind's
+     * beside the timer, the GPU acks, audio and USB) -- one title's
      * loading-time teardown thread ran there. Place it as a guest thread
      * (thread 0, or RECOMP_XSDK_GUEST_HW's list), once per thread. */
     {

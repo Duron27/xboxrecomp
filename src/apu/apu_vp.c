@@ -42,7 +42,7 @@
  * starved for a moment, it puts the next packet in the other list. Under
  * xemu's rule that packet waited behind the empty list, was played after
  * later segments or replayed, and DirectSound's lists stayed out of step
- * with the voice for the rest of the stream. Burnout 3's attract-mode
+ * with the voice for the rest of the stream. One title's attract-mode
  * trailer then dropped 15-40 ms at every packet (every 0.8-1.5 s) from the
  * first starved moment to the end of the movie. With this the stream misses
  * one frame or a few and carries on. Off by default: one title so far. */
@@ -147,7 +147,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
  * write lost one of the two: a VOICE_OFF landing between the frame thread's
  * read and write of PAR_STATE came back active, so the voice played its
  * sample out before it went idle, and DirectSound's StopEx, which waits for
- * the idle-voice trap, waited with it (Burnout 3: 79-929 ms, about once in
+ * the idle-voice trap, waited with it (one title: 79-929 ms, about once in
  * 5000 stops, the game frozen meanwhile). */
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                            hwaddr offset, uint32_t mask, uint32_t val)
@@ -1550,7 +1550,7 @@ static void voice_process(MCPXAPUState *d,
             if (count < 0) break;
             /* An active voice that keeps producing nothing is an underrun,
              * not a reason to spin. Asking it again at once cannot change the
-             * answer, and this loop holds d->lock: Burnout 3's vehicle select
+             * answer, and this loop holds d->lock: one title's vehicle select
              * sat here indefinitely while the title waited in voice_lock. */
             if (count == 0 && ++empty > 4) break;
             sample_count += count;
@@ -1784,7 +1784,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
      * takes the next idle voice after the one trapped last, wrapping round.
      * Starting from the list head every frame starved the voices behind one
      * the title leaves listed: DirectSound frees a multi-voice stream only on
-     * its last voice's notice and ignores the others, and MechAssault spun
+     * its last voice's notice and ignores the others, and one title spun
      * for ever stopping its menu music (voice 0xF2 trapped every frame, 0xF4
      * never). */
     {

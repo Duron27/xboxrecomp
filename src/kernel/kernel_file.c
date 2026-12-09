@@ -67,7 +67,7 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
  * FATX uses 16 KB clusters: 512-byte sectors, 32 sectors per cluster. That is
  * not cosmetic. A title's CRT startup asks for FileFsSizeInformation and
  * multiplies SectorsPerAllocationUnit by BytesPerSector, then *requires* the
- * product to equal the cluster size it was built for. Half-Life 2 checks for
+ * product to equal the cluster size it was built for. One title checks for
  * 0x4000 and returns STATUS_DEVICE_NOT_READY (0xC000014F) otherwise, which
  * aborts CRT init before main ever runs -- the process then exits cleanly,
  * which reads as a title that did nothing rather than one that failed.
@@ -452,7 +452,7 @@ NTSTATUS __stdcall xbox_NtCreateFile(
      * volume, not the bytes. Opening a regular file as a directory fails, and
      * the title reads STATUS_OBJECT_PATH_NOT_FOUND as "no such volume".
      *
-     * Half-Life 2's CRT probes partition0 this way during startup and treats
+     * One title's CRT probes partition0 this way during startup and treats
      * the failure as fatal. Redirecting to the directory that holds the image
      * gives a handle that is valid for exactly what the caller is going to do
      * with it, which is NtQueryVolumeInformationFile. */
@@ -832,7 +832,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
             return STATUS_SUCCESS;
         }
         case XboxFileAllocationInformation: {
-            /* Reserve space for a file. Halo's save path calls this before
+            /* Reserve space for a file. One title's save path calls this before
              * writing, and an unimplemented class here returned
              * STATUS_NOT_IMPLEMENTED, which the title turned into DOS error
              * 317 and reported as "couldn't open or create saved game file".
@@ -893,7 +893,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
         default:
             /* stderr, not xbox_log: WARN is filtered out by default, and an
              * unimplemented info class is exactly the kind of silent gap that
-             * surfaces far away. Halo's save path hits one, gets
+             * surfaces far away. One title's save path hits one, gets
              * STATUS_NOT_IMPLEMENTED, converts it to DOS error 317 and asserts
              * "couldn't open or create saved game file". */
             fprintf(stderr, "  [FILE] NtSetInformationFile: unhandled class %d\n",
@@ -923,7 +923,7 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
              * superblock's sectors-per-cluster, and the partition's size.
              * XAPI formats the utility partition with the cluster size the
              * XBE header asks for and then checks the mounted volume reports
-             * exactly that; answered with the default, Crimson Skies took the
+             * exactly that; answered with the default, one title took the
              * mismatch for a failed format and went to the dashboard. */
             {
                 LARGE_INTEGER cur, zero, sz;
@@ -1984,7 +1984,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
         default:
             /* stderr, not xbox_log: WARN is filtered out by default, and an
              * unimplemented info class is exactly the kind of silent gap that
-             * surfaces far away. Halo's save path hits one, gets
+             * surfaces far away. One title's save path hits one, gets
              * STATUS_NOT_IMPLEMENTED, converts it to DOS error 317 and asserts
              * "couldn't open or create saved game file". */
             fprintf(stderr, "  [FILE] NtSetInformationFile: unhandled class %d\n",
@@ -2154,7 +2154,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
     if (xf_stat(host_path, &st) != 0) {
         /* NT tells the two misses apart, and titles branch on it: a missing
          * parent folder is OBJECT_PATH_NOT_FOUND (win32 3), only a missing
-         * leaf is OBJECT_NAME_NOT_FOUND (win32 2). Conker's mkdir -p
+         * leaf is OBJECT_NAME_NOT_FOUND (win32 2). One title's mkdir -p
          * (sub_001F1E80) creates the parents only on 3; given 2 for
          * Z:\texture\frontend\tips it created the leaf alone, failed, and
          * put up its disc-error screen. */

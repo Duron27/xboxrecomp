@@ -97,7 +97,7 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
     /* A buffer from NtAllocateVirtualMemory in the extended range: its
      * "physical" address is its own (MmGetPhysicalAddress passes it on).
-     * Masked to 28 bits it named a RAM page instead -- Conker's voice-chat
+     * Masked to 28 bits it named a RAM page instead -- one title's voice-chat
      * streams, silent buffers at 0x74xxxxxx, played its code as full-scale
      * noise on the left speaker. */
     {
@@ -234,7 +234,7 @@ static void update_irq(MCPXAPUState *d)
 /* ---- delivering it ---------------------------------------------------- */
 
 /* HalGetInterruptVector(5) -- the APU's IRQ -- is what DirectSound connects
- * its service routine to (0x002F8E81 in Burnout 3). */
+ * its service routine to (0x002F8E81 in one title). */
 #define APU_VECTOR 5
 
 typedef void (*apu_guest_fn)(void);
@@ -992,7 +992,7 @@ static void pace_watch_stall(MCPXAPUState *d, int q, int high, int64_t now_us)
  * the thread slept out the rest, where the hardware runs one every 0.67 ms:
  * a title that stops a voice and spins until the voice walk retires it
  * (DirectSound's StopEx, then GetStatus) waited for the next bunch, up to
- * 7 ms each (Burnout 3: 924 stops in 5 minutes). The idea is from
+ * 7 ms each (one title: 924 stops in 5 minutes). The idea is from
  * DMFBMX2/xboxrecomp#21, which measured the same waits in another title.
  *
  * Each frame is due an eighth of a span after the one before it
@@ -1271,7 +1271,7 @@ static void apu_irq_stats_line(void)
 /* A stretch without a frame (APU_GAP_WARN_US) is reported with what the
  * thread was doing meanwhile. No frame means no idle-voice trap, so a title
  * that stops a voice and waits for it to be retired (DirectSound's StopEx,
- * then GetStatus) waits all of it: a 102 ms stop froze Burnout 3 once in
+ * then GetStatus) waits all of it: a 102 ms stop froze one title once in
  * ~5000. The time is the host's QueryPerformanceCounter in ms, as
  * xbox_HostNowNs gives it, so it lines up with other host-timed logs. */
 #define APU_GAP_WARN_US 20000
@@ -1336,7 +1336,7 @@ static void *mcpx_apu_frame_thread(void *arg)
         /* The doorbell ack stands in for the GP DSP, which on hardware runs
          * whatever the front end is doing. Tying it to se_frame stopped it
          * whenever FECTL was trapped or halted, and DirectSound then waits
-         * forever to post its next command: Burnout 3 stalls in
+         * forever to post its next command: one title stalls in
          * sub_002F805E polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
 
@@ -1424,7 +1424,7 @@ static void *mcpx_apu_frame_thread(void *arg)
          * behind real time, throttle never waits, and the lock is never
          * released -- while every VOICE_ON/OFF/RELEASE the title writes needs
          * it (voice_lock). A critical section is not fair, so the title's
-         * thread starved there indefinitely: Burnout 3 froze on its vehicle
+         * thread starved there indefinitely: one title froze on its vehicle
          * select, blocked in voice_lock at raised IRQL, which in turn held
          * off every USB interrupt. */
         qemu_mutex_unlock(&d->lock);

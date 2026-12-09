@@ -19,7 +19,7 @@ extern ptrdiff_t g_xbox_mem_offset;
 #define NV2A_TEST_MEM32(addr) (*(volatile uint32_t *)NV2A_TEST_PTR(addr))
 
 /* Push buffer pointers - game-specific, override before including.
- * Default values are from Burnout 3 as reference. Your game will
+ * Default values are from one title as reference. Your game will
  * have different addresses - find them via xemu GDB debugging. */
 #ifndef PB_BASE_ADDR
 #define PB_BASE_ADDR  0x35D69C

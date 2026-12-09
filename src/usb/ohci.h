@@ -3,7 +3,7 @@
  *
  * A title reaches its gamepad through XAPI, which is statically linked into
  * the image and drives the OHCI controller registers directly rather than
- * going through anything this runtime can shim. Half-Life 2 registers a 4 KB
+ * going through anything this runtime can shim. One title registers a 4 KB
  * block at 0xFED00000 and takes an interrupt vector for it, then reads
  * HcRevision out of an aperture backed by zeroed RAM, concludes there is a
  * host controller with no root hub ports, and enumerates nothing.

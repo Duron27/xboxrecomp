@@ -404,7 +404,7 @@ static void present_copy(uint32_t fb_va, uint32_t pitch)
      * and 2x2 twice as tall as well: the pitch gives the width factor, the
      * executor's hint the height one. Taken as 8 bpp, every flip of the
      * dashboard's 1280x960 surface was dropped and the window stayed black;
-     * taken as 2x2, Simpsons' 1280x480 (2x1) surface showed as three
+     * taken as 2x2, one title's 1280x480 (2x1) surface showed as three
      * squeezed screens, rows read past the bottom of the frame. */
     /* With the pixel size known, the width factor is whichever the (padded)
      * pitch holds: 2x when two samples a pixel fit. */

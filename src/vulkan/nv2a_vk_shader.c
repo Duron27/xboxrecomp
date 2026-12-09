@@ -76,7 +76,7 @@ static const char *s_vs =
     /* The NV2A rasterises from 12.4 fixed point: x and y truncated to a
      * sixteenth of a pixel, which is why D3D adds 1/32 to its half-pixel
      * offset. Unsnapped, a full-surface quad at 0.53125 missed row and
-     * column 0 (pixel centres 0.5): Morrowind's ripple textures kept a
+     * column 0 (pixel centres 0.5): one title's ripple textures kept a
      * stale edge that wrapped into a grid of dark lines on the water.
      * pc.vp.w: 16 (the snap), 0 for none (RECOMP_VK_NO_SNAP). */
     "    vec2 sp = pc.vp.w > 0.0 ? floor(a_pos.xy * pc.vp.w) / pc.vp.w : a_pos.xy;\n"
@@ -951,7 +951,7 @@ char *nv2a_vk_gen_fragment(const Nv2aVkShaderKey *k)
          "    vec4 bump[4]; vec4 bumpls[4]; vec4 eye;\n"
          "} u;\n"
          /* SET_DOT_RGBMAPPING: 0 as is; 1 D3D signed, biased with 0x80 as
-          * 0 (Morrowind's water normal map: z 0xFB, x and y 0x7E); 2 GL
+          * 0 (one title's water normal map: z 0xFB, x and y 0x7E); 2 GL
           * signed, 2x-1; 3 NV signed, two's complement. 4 HILO as GL;
           * 5-7 HILO hemisphere, z rebuilt from x and y. */
          "vec3 sb(vec4 c) { vec3 v = floor(c.rgb * 255.0 + 0.5);\n"
@@ -971,7 +971,7 @@ char *nv2a_vk_gen_fragment(const Nv2aVkShaderKey *k)
     if (k->wbuffer)
         /* W-buffer: the hardware stores w, the eye distance, interpolated
          * perspective-correct, over the buffer's maximum (xemu psh.c) --
-         * not z/w. Morrowind's W-buffer projection leaves z/w nearly
+         * not z/w. One title's W-buffer projection leaves z/w nearly
          * constant (1.6766e7 of 2^24 across a whole interior) while w runs
          * 0..2^24, so storing z/w sorted near and far wrongly: far deck
          * planks over Jiub. w <= 0 is behind the eye: the far plane stands

@@ -7,7 +7,7 @@
  * texture stages compile to them too, so a title never draws without them.
  * The executor used to stand in with "texel * diffuse" from stage 0, which is
  * right for a menu quad and wrong for anything that mixes two textures --
- * Burnout 3 composites its whole 3D scene into the frame that way.
+ * one title composites its whole 3D scene into the frame that way.
  *
  * The encoding (ICW/OCW bit layout, input mappings, output scale/bias, mux,
  * final combiner) follows xemu's pixel-shader generator

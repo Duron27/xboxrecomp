@@ -179,7 +179,7 @@ int main(void)
         check(!xbox_FrameCounterOwned(&w, 1, 8, 8, 0), "unchanged since the bump: ours");
         check(!xbox_FrameCounterOwned(&w, 1, 8, 3, 0), "went backwards (device reset): ours");
 
-        /* Burnout 3 at boot: one move on its own (3 after 2), then only the
+        /* One title at boot: one move on its own (3 after 2), then only the
          * toolkit's bumps, at 11 flips a second (a slow host). The counter
          * stays the toolkit's however long it runs on. */
         memset(&w, 0, sizeof w);
@@ -248,7 +248,7 @@ int main(void)
         }
         check(all && word == 7 + 20 * 6, "off: bumped every time, never handed over");
 
-        /* On, Burnout 3: seeded at 2, one move on its own, then only bumps. */
+        /* On, one title: seeded at 2, one move on its own, then only bumps. */
         memset(&b, 0, sizeof b);
         word = 1;
         check(xbox_FrameCounterBump(&b, &word, 1, ms += 90)

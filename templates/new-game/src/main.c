@@ -389,7 +389,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * Without this recomp_lookup falls back to a binary search over the
      * whole function table -- roughly log2(n) branches on *every*
      * indirect call, which for a 45,000-function C++ title is about 16
-     * every time the game goes through a vtable. Half-Life 2 spent most
+     * every time the game goes through a vtable. One title spent most
      * of its static initialisation inside recomp_lookup for exactly this
      * reason, and it read as a hang.
      *

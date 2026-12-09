@@ -124,7 +124,7 @@ static int surface_hits_image(uint32_t base, uint32_t bytes)
  * pages, so a framebuffer at physical 0x84000 does not overlap it. Here it
  * would.
  *
- * The title tells us which it is by where it allocated. Half-Life 2's
+ * The title tells us which it is by where it allocated. One title's
  * framebuffer comes from MmAllocateContiguousMemory, which this runtime
  * serves from the window at XBOX_CONTIG_BASE, so physical P is visible at
  * XBOX_CONTIG_BASE + P -- clear of the image, and the same bytes the title's
@@ -147,7 +147,7 @@ static uint32_t dma_resolve(uint32_t offset)
      *
      * Checking this BEFORE the image test is the whole point. The image test
      * only catches an offset that would land on the title's code, and whether
-     * it does is an accident of where the image happens to end: Half-Life 2's
+     * it does is an accident of where the image happens to end: one title's
      * colour surface is physical 0x00A6C000, which clears the image by 700 KB.
      * So it looked like an ordinary VA, and the executor cleared 1.2 MB of
      * black straight through the guest heap -- which faulted the title three
@@ -216,7 +216,7 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 /* The buffer flip. A title double-buffers by telling the GPU which buffer
  * the CRTC reads and which it draws into, advancing the write index and
  * then stalling until the flip has happened. Ignoring these means the
- * stall never clears: Half-Life 2's loader submits its initialisation,
+ * stall never clears: one title's loader submits its initialisation,
  * asks for a flip, and waits for it in a loop that makes no kernel calls
  * and burns no dispatch, which reads as a hang with no cause.
  *
@@ -240,8 +240,7 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 #define NV097_INLINE_ARRAY                0x1818
 /* Immediate-mode vertices. SET_VERTEX3F/4F carry the position, and writing
  * its last component completes a vertex using whatever the SET_VERTEX_DATA*
- * registers currently hold for the other attributes. This is how Half-Life
- * 2's Xbox loader and the game's own 2D drawing submit every quad -- neither
+ * registers currently hold for the other attributes. This is how one title's Xbox loader and the game's own 2D drawing submit every quad -- neither
  * uses INLINE_ARRAY -- so without these the executor saw SET_BEGIN_END pairs
  * with nothing attached and reported `draws 0` while a million and a half
  * textured quads a minute went past it. */
@@ -322,7 +321,7 @@ static struct {
      * sequence came out as 12 black BMPs. */
     uint32_t drawn_offset;
     /* ...and the shape of that surface. A title also draws into small
-     * render targets (Burnout 3: 128x128 shadow/reflection maps, pitch 512),
+     * render targets (one title: 128x128 shadow/reflection maps, pitch 512),
      * often after the main scene, so "last surface drawn" alone picked one of
      * those and read it with the framebuffer's pitch: horizontal noise. The
      * biggest surface drawn since the last flip is the one being presented. */
@@ -715,7 +714,7 @@ static void note_drawn(void)
 {
 #if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
     /* Scanout is linear only: a swizzled render target is never the frame.
-     * GTA San Andreas draws a 1024x512 swizzled target each frame; bigger
+     * One title draws a 1024x512 swizzled target each frame; bigger
      * than its 640x480 back buffer, it won the largest-area rule below and
      * the window showed its swizzled texels as a 640x480 linear frame. */
     if (((s_gpu.format >> 8) & 0xF) == 2)
@@ -736,7 +735,7 @@ static uint32_t surface_bpp(void)
 {
     /* The surface format says it outright (NV097_SET_SURFACE_FORMAT_COLOR).
      * Deriving it from pitch / clip width -- the only way before -- is right
-     * only while the clip spans the whole surface: Burnout 3 narrows the clip
+     * only while the clip spans the whole surface: one title narrows the clip
      * to a 250-pixel window to draw its option values, 2560 / 250 came out as
      * 10 bytes a pixel, and every such text quad was refused. */
     switch (s_gpu.format & 0xF) {
@@ -986,7 +985,7 @@ static inline int texel_fmt(const Texture *t, uint32_t fmt, const uint8_t *p,
  * from the bottom up, so in a power-of-two texture each aligned T x T tile
  * (T at most the smaller side) is one contiguous run of the source: reading
  * tile by tile walks memory in order. Row by row it jumps all over, and the
- * decode was mostly cache misses (Morrowind's menu: ~20 ms a texture on the
+ * decode was mostly cache misses (one title's menu: ~20 ms a texture on the
  * 360, the guest waiting on it). */
 #define SWZ_TILE 32
 static uint32_t *s_xo, s_xo_cap;
@@ -1532,7 +1531,7 @@ static void clear_surface(uint32_t param)
         } else if (bpp == 2) {
             /* The clear value is a pixel of the surface's own format, its
              * low 16 bits here (xemu pgraph_get_clear_color): D3D packs it
-             * so. Conker clears its 5:6:5 light maps with 0x0000FFFF, white;
+             * so. One title clears its 5:6:5 light maps with 0x0000FFFF, white;
              * read as A8R8G8B8 it came out cyan and the lobby green. */
             uint16_t v = (uint16_t)s_gpu.clear_color;
             uint16_t *p = (uint16_t *)row + s_gpu.clip_x;
@@ -1734,7 +1733,7 @@ static inline int texel_fmt(const Texture *t, uint32_t fmt, const uint8_t *p,
         *argb = xbox_le32((const uint32_t *)(p) + (u)) | 0xFF000000u;
         return 1;
 
-    /* 8-bit palette index, swizzled. Burnout 3 draws its logo and frontend
+    /* 8-bit palette index, swizzled. One title draws its logo and frontend
      * header art this way; without a case every such quad came out as the
      * unsupported-format fill, a white box where the logo should be. */
     case 0x0B:                                      /* SZ_I8_A8R8G8B8 */
@@ -2089,7 +2088,7 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
     /* Blending, with the GL factor set and equations the NV2A takes.
      *
      * Only SRC_ALPHA / ONE_MINUS_SRC_ALPHA used to be honoured and every other
-     * pair was written opaque. Menus never noticed; a race does: Burnout 3
+     * pair was written opaque. Menus never noticed; a race does: one title
      * finishes its 3D frame with screen-space passes that modulate or add
      * over the scene, and written opaque they paint the whole view over. */
     if (s_gpu.blend_enable
@@ -2361,7 +2360,7 @@ static void raster_triangle(const float a[2], const float b[2],
 /* Which attribute carries the colour.
  *
  * Slot 3 is diffuse by convention and titles that follow it are read straight
- * from there. Half-Life 2 does not: its vertex is position, colour, texcoord
+ * from there. One title does not: its vertex is position, colour, texcoord
  * at stride 24, and the colour arrives in slot 5. So fall back to the format
  * rather than the slot number -- D3DCOLOR is the one attribute type that is
  * only ever a colour, which makes it a stronger signal than the convention. */
@@ -2381,7 +2380,7 @@ static const VertexAttr *color_attr(void)
 /* Attribute 9 is texture coordinate 0 in the NV2A vertex layout, the same way
  * 0 is position and 3 is diffuse -- for a title that follows the convention.
  *
- * Half-Life 2 does not, in either place. Its menu and HUD vertex is position,
+ * One title does not, in either place. Its menu and HUD vertex is position,
  * colour, texcoord at stride 24, with the colour in slot 5 and the texcoords
  * in slot 7, so reading slot 9 found nothing and every batch drew untextured.
  * That is invisible rather than wrong-looking: the menu paints a full-screen
@@ -2471,8 +2470,7 @@ static uint32_t vertex_color(uint32_t index)
 
 /* Is this batch transformed by the fixed-function unit? Inline-array batches
  * too: the hardware feeds them through the same transform, and a title that
- * draws its 2D front end as inline quads in unit coordinates (Simpsons Hit &
- * Run: x 0..1, y 0..0.75, composite matrix set) drew nothing when they were
+ * draws its 2D front end as inline quads in unit coordinates (one title: x 0..1, y 0..0.75, composite matrix set) drew nothing when they were
  * read as screen pixels. RECOMP_FFP_INLINE=0 restores the old split. */
 static int ffp_inline(void)
 {
@@ -2540,7 +2538,7 @@ static int ffp_flip_normals(void)
  * the blend of modelview 0..3 by the weight attribute, the last weight
  * implied as 1 - the others (xemu vsh.c). D3D sets the composite matrix to
  * the projection alone for a skinned draw, so a skinned mesh run through the
- * composite as if unskinned stays in model space around the eye: Morrowind's
+ * composite as if unskinned stays in model space around the eye: one title's
  * characters, which drew as a wall over the camera. */
 static void ffp_eye(uint32_t index, const float pos[4], const float *nrm,
                     float e[4], float n[3])
@@ -2585,7 +2583,7 @@ static void ffp_eye(uint32_t index, const float pos[4], const float *nrm,
 
 /* An FFP input as the hardware reads it: from its array, or with no array
  * (size 0) the current value the SET_VERTEX_DATA* methods left, as the
- * program path does. Morrowind's stencil shadow volumes carry positions
+ * program path does. One title's stencil shadow volumes carry positions
  * only and are lit: refusing to light a vertex with no normal array painted
  * them opaque white, where the lit colour has the material's alpha of 0. */
 static int ffp_fetch(uint32_t slot, uint32_t index, float out[4])
@@ -2604,7 +2602,7 @@ static int ffp_fetch(uint32_t slot, uint32_t index, float out[4])
  * object position, SPHERE_MAP, REFLECTION_MAP and NORMAL_MAP from the
  * eye-space normal -- and SET_TEXTURE_MATRIX_ENABLE (0x0420 + 4*stage)
  * then transforms it by SET_TEXTURE_MATRIX (0x06C0 + 64*stage). Water and
- * environment maps are built from these; left out, Morrowind's water
+ * environment maps are built from these; left out, one title's water
  * looked its normal map up with the raw coordinates -- noise. */
 static void ffp_texgen(uint32_t index, const float pos[4], Nv2aVshOutput *out)
 {
@@ -2720,7 +2718,7 @@ static int lit_color(uint32_t index, float out[4])
      * (xemu's LTCTXA_CM_COL, named MATERIAL_EMISSION), scales the vertex
      * colour where COLOR_MATERIAL takes the ambient (bits 2-3) from it --
      * the global ambient, then -- and an emissive from the vertex (bits 0-1)
-     * adds it. Morrowind's UI is lit with no lights, ambient from the vertex
+     * adds it. One title's UI is lit with no lights, ambient from the vertex
      * and 0x03A8 = 1: its gold text is the vertex colour; without this term
      * it drew black, and adding 0x03A8 itself drew it white. */
     for (i = 0; i < 3; i++) {
@@ -2834,7 +2832,7 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
      * xemu vsh.c): from the eye-space position, the fog plane, the specular
      * alpha or the fog-coordinate attribute. Left at 0 it reads as full fog
      * in LINEAR mode, and every pixel of a fogged scene came out the fog
-     * colour -- Morrowind's ship interior was a flat brown wash. */
+     * colour -- one title's ship interior was a flat brown wash. */
     if (s_gpu.fog_enable) {
         float e[4], a[4], d;
         ffp_eye(index, in, NULL, e, NULL);
@@ -2977,7 +2975,7 @@ static int s_bfull_missing;
 
 /* The batch arrays, about 7 MB together. Allocated when the back end
  * registers, before the title starts, and not at its first draw: on the PS4
- * the host has under 100 MB of flexible memory, and once Morrowind's game
+ * the host has under 100 MB of flexible memory, and once one title's game
  * image had filled its caches the calloc failed. Every triangle was then
  * dropped without a word, and the screen alternated between the title's
  * light-blue clear and black. */
@@ -3690,7 +3688,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
 
 /* Worker threads for big triangles.
  *
- * The rasteriser is a software GPU, and a Burnout 3 frame is dominated by a
+ * The rasteriser is a software GPU, and one title's frame is dominated by a
  * handful of full-screen passes -- composites, blurs, the menu backdrops --
  * each two triangles of 300,000 pixels through the register combiners. Those
  * split cleanly by row: every pixel reads only its own depth and colour, so
@@ -4271,7 +4269,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
  * exactly and the same way for both triangles on an edge. Clipping here
  * instead put the new vertices at w = NV_CLIP_W, where a rounding
  * difference between two triangles clipping a shared edge each in its own
- * direction grows into pixels: Morrowind's water tiles near the eye showed
+ * direction grows into pixels: one title's water tiles near the eye showed
  * dark seams. RECOMP_VK_CPU_CLIP=1 clips here again. s_hw_clip (declared
  * above raster_xf_triangle) lets a triangle with w <= 0 corners through. */
 
@@ -4459,7 +4457,7 @@ static void xf_transform_job(int k, int n)
  * gather each distinct vertex's inputs once, index them into a triangle
  * list, and hand both over with the program and c[]. The CPU interpreter
  * was the executor's whole cost -- one thread shading every vertex while
- * the title waited on the GPU (Conker's lobby: 4 fps). 0: not taken (no
+ * the title waited on the GPU (one title's lobby: 4 fps). 0: not taken (no
  * back end for it, a program that writes c[], a traced frame, or
  * RECOMP_VK_CPU_VSH=1), and the batch goes through the interpreter. */
 /* Its staging (about 18 MB), allocated by executor_alloc. */
@@ -4469,7 +4467,7 @@ static uint32_t *gv_vidx, *gv_slot, *gv_stamp, *gv_where;
 /* Every large array the executor works in, allocated once when a back end
  * registers -- before the title runs and fills the host's memory -- instead
  * of by the first batch that needs it. On the PS4 the host has under 100 MB
- * of flexible memory; Morrowind's game image (morrowind.xbe, after New Game)
+ * of flexible memory; one title's game image (its second XBE, after New Game)
  * had used it up by its first draw, the transform outputs' calloc failed,
  * and every batch returned without drawing: the screen alternated between
  * the title's clear colour and black. A failure is now said once, with the
@@ -4996,7 +4994,7 @@ static void raster_batch_program(void)
         s_xf_failed = 0;
         /* Fixed function too: ffp_vertex reads only the batch's state (its
          * lazily read env switches settle to the same value on any thread).
-         * On the 360 it was 40% of the GPU thread in Morrowind's exteriors,
+         * On the 360 it was 40% of the GPU thread in one title's exteriors,
          * one core shading every vertex. RECOMP_FFP_MT=0 keeps it serial. */
         static int ffp_mt = -1;
         if (ffp_mt < 0) {
@@ -5589,7 +5587,7 @@ static void draw_primitive(void)
                     s_gpu.attr[0].type, s_gpu.attr[0].size, s_gpu.attr[0].stride);
             /* The texture stage, for either kind of batch. This used to print
              * only for inline batches, which meant a title drawing through
-             * vertex arrays -- Half-Life 2's menu, for one -- showed no
+             * vertex arrays -- one title's menu, for one -- showed no
              * texture state at all, and the reason a quad sampled flat was
              * invisible. */
             fprintf(stderr, "  [GPU]   tex: off 0x%08X %ux%u pitch %u"
@@ -5808,7 +5806,7 @@ static void imm_emit_vertex(void)
  * Each sets an attribute's current value; completing attribute 0 -- the
  * position -- emits a vertex carrying every attribute as it stands. This used
  * to keep position, diffuse and texcoord 0 only, which dropped any quad with
- * a second texture coordinate: Burnout 3 composites its whole 3D scene into
+ * a second texture coordinate: one title composites its whole 3D scene into
  * the frame with exactly such a quad, and the frame never got the scene. */
 static int imm_vertex_method(uint32_t method, uint32_t param)
 {
@@ -6133,7 +6131,7 @@ void nv2a_pb_exec_backend_sync(void)
  * GPU thread's loop. A title that waits for one (XDK D3D's
  * GetVisibilityTestResult loops while the test is incomplete) kicks once and
  * then only reads the report slot, so the poll on the kick above never comes
- * again: the GPU thread sat idle with the answer ready, and Morrowind froze
+ * again: the GPU thread sat idle with the answer ready, and one title froze
  * for two seconds at a time until something else polled. The hardware writes
  * a report as soon as the GPU gets there; this is that. */
 void nv2a_pb_exec_report_tick(void)
@@ -6149,7 +6147,7 @@ void nv2a_pb_exec_report_tick(void)
  * SET_CONTEXT_SURFACES (0x19C) and copies POINT_IN (0x300) to POINT_OUT
  * (0x304) when SIZE (0x308) arrives. Objects are told apart by handle: each
  * subchannel's SET_OBJECT (0x0000), and the surfaces object is the one the
- * blit names. Unimplemented, every copy was dropped: Morrowind's save
+ * blit names. Unimplemented, every copy was dropped: one title's save
  * thumbnails were compressed from a destination nobody wrote (all black).
  * Rendered surfaces are written back before the copy reads them. */
 static uint32_t s_sub_handle[8];
@@ -6249,7 +6247,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
              * back first, or the CPU reads stale memory. Opt-in with
              * RECOMP_VK_KICK_SYNC=1: it reads every render target back on
              * every release and cost a third of the frame rate, and the
-             * reads it was meant for (Morrowind's save thumbnails) go
+             * reads it was meant for (one title's save thumbnails) go
              * through the 2D blit, which syncs on its own. */
 #if defined(__ORBIS__) || defined(__XSDK__)
             {
@@ -6377,7 +6375,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * everything would report. */
     /* Both walks: the segment walk executes the marker just as the DMA walk
      * does, and a latch that never moves leaves D3D's wait for it running
-     * for ever once a kickoff completes quickly (Morrowind's loader). */
+     * for ever once a kickoff completes quickly (one title's loader). */
     if (method == 0x0310 && subch == 5) {
         volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
 
@@ -6502,8 +6500,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         /* The GPU's answer to a visibility test: 16 bytes at the report
          * DMA offset -- a timestamp, the pixel count, and 0 for "done".
          * Never written, a title polling it (D3D's GetVisibilityTestResult
-         * starts the slot at 0xFFFFFFFF) sees every test incomplete. Burnout
-         * 3 culls its world with these, so the race's main view drew only
+         * starts the slot at 0xFFFFFFFF) sees every test incomplete. One title culls its world with these, so the race's main view drew only
          * the sky while the cube-map passes, which do not test, drew it all.
          * The report DMA object starts at physical 0 here, as D3D sets it. */
         uint32_t at = dma_resolve(param & 0x00FFFFFFu);
@@ -6511,7 +6508,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         /* A GPU back end draws instead of the rasteriser, so only it knows
          * how many samples passed: it writes the report when its queries
          * finish. Answering 0 here made every visibility-tested object
-         * count as hidden (Conker's lobby characters vanished as soon as
+         * count as hidden (one title's lobby characters vanished as soon as
          * the game started testing them). */
         if (backend_draws() && s_backend->report_get) {
             s_backend->report_get(at, stamp);

@@ -1167,7 +1167,7 @@ static DWORD_PTR process_mask_capture(void)
  * thread runs only when nothing else can. With the title's threads sharing a
  * host core (RECOMP_GUEST_CPUS=one) Linux gave every thread an equal share,
  * so a CRI idle counter (priority -15, a loop with no kernel call) took half
- * the core from Crash Nitro Kart's main thread. Each level becomes a nice
+ * the core from one title's main thread. Each level becomes a nice
  * value, wide apart because the console's levels are strict, and idle
  * becomes SCHED_IDLE.
  *
@@ -1374,7 +1374,7 @@ DWORD ResumeThread(HANDLE h)
  * point the Xbox kernel would deliver its suspend APC) or acknowledges
  * (w32_SuspendAck) and parks the next time it returns to guest code. Xbox
  * titles rely on it: on the one-CPU console a suspended thread cannot run
- * again until resumed, and CRI middleware (Crash Nitro Kart's movies)
+ * again until resumed, and CRI middleware (one title's movies)
  * suspends its server threads to edit their state without locks. Counted
  * only, those threads kept running and the title hung at its intro movie. */
 static int s_suspend_sig;
@@ -2396,7 +2396,7 @@ static int anon_map_fd(const char *name)
  * are each charged to the app's small flexible-memory pool (~448 MB), so the
  * Xbox layout -- RAM, a mirror, the contiguous window, the tiled aperture --
  * used about 350 MB of it and left the host under 100 MB: the GPU executor's
- * arrays failed to allocate in Morrowind's game image and nothing drew.
+ * arrays failed to allocate in one title's game image and nothing drew.
  * Direct memory comes from the multi-GB game budget, and every
  * sceKernelMapDirectMemory view of one allocation aliases it at no extra
  * charge. Native execution needs the views executable: checked once, and

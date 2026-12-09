@@ -480,7 +480,7 @@ static HANDLE g_pfb_ack_thread = NULL;
  *
  * D3D8 talks to the GPU through set-a-bit / wait-for-hardware-to-clear-it
  * handshakes. Against plain RAM the bit is set and nothing ever clears it, so
- * the title spins forever. Halo hangs in the push-buffer kick at 0x001EF930:
+ * the title spins forever. One title hangs in the push-buffer kick at 0x001EF930:
  *
  *     mov  [eax+0x100410], edx     ; set 0x10000
  *   L: test [eax+0x100410], 0x10000
@@ -499,12 +499,12 @@ static HANDLE g_pfb_ack_thread = NULL;
  * name the register.
  */
 static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
-    { 0x100410, 0x00010000u },  /* PFB flush kick, Halo 0x001EF930 */
+    { 0x100410, 0x00010000u },  /* PFB flush kick, one title 0x001EF930 */
 
     /* Interrupt status registers. These are write-1-to-clear on hardware, so
      * an ISR "clearing" one writes the pending bit back -- against plain RAM
      * that sets it instead, the interrupt stays pending forever, and the
-     * service routine re-enters until the stack is gone. Halo dies exactly
+     * service routine re-enters until the stack is gone. One title dies exactly
      * that way: CMiniport::ServiceGrInterrupt writes 0x1000 to PGRAPH_INTR to
      * acknowledge, reads it back still pending, and recurses into a native
      * stack overflow.
@@ -523,7 +523,7 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
  * where an interrupt-pending bit is false because nothing raises interrupts,
  * a queue-empty bit is true because nothing is queued.
  *
- * Halo's CMiniport::TilingUpdateIdle spins until the PFIFO caches report
+ * One title's CMiniport::TilingUpdateIdle spins until the PFIFO caches report
  * empty (0x001F5CD1). Zeroed RAM says "not empty" forever, so tile setup
  * during CDevice::InitializeFrameBuffers never completes.
  *
@@ -538,7 +538,7 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
 /*
  * PFIFO channel DMA pointers. Software writes DMA_PUT and spins until the GPU
  * advances DMA_GET to match -- "you have consumed everything I submitted".
- * Halo's wait is at 0x001F3948:
+ * One title's wait is at 0x001F3948:
  *
  *   L: call BusyLoop
  *      ecx = [[dev+0x2304] + 0x44]   ; DMA_GET
@@ -598,7 +598,7 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
  * Some hardware registers are clocks, not flags: software reads them and waits
  * until the value passes a target. Against zeroed RAM the value never moves and
  * the wait is forever. DirectSound's CMcpxCore::SetupVoiceProcessor spins on
- * the APU sample counter at 0xFE820010 exactly this way, which is where Halo
+ * the APU sample counter at 0xFE820010 exactly this way, which is where one title
  * stopped once input initialisation started working.
  *
  * Ticking it is the honest model: on hardware this counter advances on its own
@@ -810,7 +810,7 @@ static void ac97_arm_write_trap(void)
     /* Every POSIX host with a store decoder (xbox_Ac97PosixFault): Linux
      * x86-64 as well as arm64. It used to be arm64 only, so x86-64 Linux fell
      * through to the Win32 VEH path below, which the shim cannot arm, and a
-     * DirectSound channel reset spun forever (Conker, sub_004CE34C). */
+     * DirectSound channel reset spun forever (one title, sub_004CE34C). */
 #if !defined(_WIN32) && (defined(__aarch64__) \
         || defined(XBOX_HOST_X64_FAULTS))
     (void)old;
@@ -1289,7 +1289,7 @@ int xbox_Nv2aFrameCounter(uint32_t device_ptr_va, uint32_t counter_off)
  *
  * The timer below exists for a title nothing presents for. Once the
  * pushbuffer executor is actually running flips, the timer is the wrong
- * clock and an actively harmful one: Half-Life 2's loader paces its intro on
+ * clock and an actively harmful one: one title's loader paces its intro on
  * this count, so a 62 Hz timer against an executor managing a fraction of a
  * frame per second ran the video forward in virtual time far faster than it
  * could be drawn. Only every few hundredth frame was ever presented, each one
@@ -1752,7 +1752,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
              * pointer. XDK D3D (re)activates its channel that way when it
              * creates a device: CACHE1_DMA_PUT = GET = 0, DMA_INSTANCE = the
              * new ring's DMA object, then a jump to the new ring at physical
-             * 0 (Conker re-creates its device at boot; without this the
+             * 0 (one title re-creates its device at boot; without this the
              * fetch stayed in the old ring and D3D spun on GET for 42 s). */
             static uint32_t cache1_get_mirror;  /* last CACHE1_DMA_GET we wrote */
             volatile uint32_t *cache1_get =
@@ -1862,7 +1862,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                  * GET to reach PUT and then read the surface with the CPU,
                  * so Vulkan's work has to be finished and in guest memory
                  * first (xemu finishes it before GET moves as well).
-                 * Morrowind's save thumbnails and its local map read a
+                 * One title's save thumbnails and its local map read a
                  * render target back this way and came out black. */
                 {
                     extern void nv2a_pb_exec_backend_sync(void);
@@ -1877,7 +1877,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                                               + NV2A_USER_DMA_GET);
                     /* Only if the title has not moved GET itself during
                      * the walk. D3D re-creating its device points GET at a
-                     * new ring (Conker: 0x01002A88 -> 0x01A01000); storing
+                     * new ring (one title: 0x01002A88 -> 0x01A01000); storing
                      * the PUT read before the walk over that put GET back in
                      * the old ring, it then matched get_written so nothing
                      * resynced, and the walk ran from the old ring to the
@@ -1937,7 +1937,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         }
 
         /* Advance KeTickCount. It was written once at init and left frozen,
-         * which silently breaks every timeout that polls it: Halo's DHCP setup
+         * which silently breaks every timeout that polls it: one title's DHCP setup
          * waits on a tick deadline that never arrives and spins forever bringing
          * up XNet. A live clock is also just the truth -- KeTickCount ticks on
          * hardware whether or not anyone is asleep. GetTickCount() shares the
@@ -1955,7 +1955,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
  * console clears it as soon as the write-combine flush drains. Here it was
  * cleared only by the ack thread, between pushbuffer commands -- and that
  * thread also presents, so while it sat in a Vulkan present sync no kickoff
- * anywhere could finish. Morrowind's loader updates its loading screen once
+ * anywhere could finish. One title's loader updates its loading screen once
  * per record, a kickoff each, while a second thread redraws the screen as
  * fast as it can: every record waited on a present, a millisecond apiece,
  * and the bar did not visibly move. This thread answers the flush on its
@@ -1979,7 +1979,7 @@ static DWORD WINAPI pfb_ack_thread(LPVOID param)
 #if defined(__XSDK__) || defined(__ORBIS__)
     /* The 360 kernel's shortest sleep is a clock tick, ~2 ms (xsdk
      * docs/HARDWARE.md), not 20 us: every kickoff waited that long, and
-     * Morrowind's level load (a kickoff per record) sat on its loading
+     * one title's level load (a kickoff per record) sat on its loading
      * screen for minutes. So after a flush the thread polls without
      * sleeping for FLUSH_HOT_NS, while kickoffs keep coming, and only
      * sleeps once they stop. */
@@ -1992,7 +1992,7 @@ static DWORD WINAPI pfb_ack_thread(LPVOID param)
 #if defined(__ORBIS__) || defined(__XSDK__)
             /* Back-pressure. XDK D3D reuses its ring by fence records that
              * assume the GPU is never a whole ring behind -- true of the
-             * hardware, not of a slow front end: Morrowind's writer lapped
+             * hardware, not of a slow front end: one title's writer lapped
              * the walk, found a two-laps-old record for the space it wanted
              * and wrote over commands not yet read (fences 0x789.. written
              * while the walk had released 0x767). Every kickoff flushes
@@ -2067,9 +2067,9 @@ ptrdiff_t g_xbox_mem_offset = 0;
  *
  * RECOMP_ICALL uses these to decide whether an indirect-call target is code
  * before dispatching it. This used to be a hardcoded "0x00400000..0xFE000000 is
- * not code" test, which is true for Burnout 3 -- its .text ends at 0x002CC200,
+ * not code" test, which is true for one title -- its .text ends at 0x002CC200,
  * so everything above 0x400000 really is data -- and false for any title with
- * more code than that. Half-Life 2's .text runs to 0x005F4A6C, so the constant
+ * more code than that. One title's .text runs to 0x005F4A6C, so the constant
  * silently discarded every indirect call into the top two thirds of the game,
  * including the one that enters its main. No log, no crash: eax = 0 and carry
  * on, which looks exactly like a function that returned early.
@@ -2830,7 +2830,7 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
      * register that was stuck did not appear at all.
      *
      * Both sides of the channel, because which one the title consults is a
-     * property of its D3D and not of the hardware: Halo waits on the USER
+     * property of its D3D and not of the hardware: one title waits on the USER
      * pair, DDS9 reads USER first and falls back to PFIFO's DMA_SUBROUTINE.
      * Printing only the pair that some other title used is how this stayed
      * invisible. */
@@ -3041,7 +3041,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * 0x80000000 -- exactly the host range the contiguous window (guest
          * 0x80000000) needs, which then fails with error 487 and the first
          * touch of the kernel page faults. Larger map sizes push the span
-         * above 4 GB, which is why Half-Life 2 (768 MB) never saw it. Doing
+         * above 4 GB, which is why one title (768 MB) never saw it. Doing
          * this on Windows needs placeholder reservations (VirtualAlloc2),
          * which is what RECOMP_WIN_PLACEHOLDER above does. */
         g_span_size = g_memory_size * (size_t)(1 + XBOX_NUM_MIRRORS);
@@ -3292,7 +3292,7 @@ table_mapped:
      * Dynamically load ALL XBE sections by parsing the section headers.
      *
      * This replaces the old approach of hardcoding section addresses for
-     * a specific game (Burnout 3). By reading the section table from the
+     * a specific game. By reading the section table from the
      * XBE header, any game's sections are loaded automatically.
      *
      * Every section is copied to its original Xbox VA:
@@ -3459,7 +3459,7 @@ table_mapped:
      * the mapped address range (this is what tools/xbe_parser does).
      *
      * Debug XBEs are not an edge case here: they are the builds most worth
-     * recompiling, since they still carry assert strings and symbols. Halo's
+     * recompiling, since they still carry assert strings and symbols. One title's
      * cachebeta.xbe is one, and assuming the retail key decoded its thunk
      * table to 0xB4F98174 instead of 0x00253090, which silently fell back to
      * the compile-time default and resolved 0 of 378 kernel imports.
@@ -3669,7 +3669,7 @@ table_mapped:
      * MmAllocateContiguousMemory hands back addresses in this window: physical
      * page P is visible at 0x80000000 + P. Titles that pin buffers at fixed
      * physical addresses then use the whole range, so it has to be backed for
-     * its full length - Halo pins 3.4 MB at 0x61000 and 22 MB at 0x3A6000, and
+     * its full length - one title pins 3.4 MB at 0x61000 and 22 MB at 0x3A6000, and
      * with only the fake kernel page mapped here a write walked off the end of
      * it a few pages in.
      *
@@ -3724,7 +3724,7 @@ table_mapped:
      * that only calls D3D never notices, but the D3D8 library is linked into
      * the XBE rather than provided by the kernel, so once execution is inside
      * it the register pokes are just loads and stores in recompiled code.
-     * Halo faults reading 0xFD001804 during rasterizer_preinitialize, a few
+     * One title faults reading 0xFD001804 during rasterizer_preinitialize, a few
      * instructions after Direct3DCreate8 returns.
      *
      * Backed as ordinary zeroed RAM. That is enough to get through
@@ -3775,7 +3775,7 @@ table_mapped:
      *   0xFED00000  USB0 / USB1
      *   0xFEF00000  NIC
      *
-     * Halo faults reading 0xFED00000 during input initialisation -- the XDK's
+     * one title faults reading 0xFED00000 during input initialisation -- the XDK's
      * USB code talks to the host controller's registers rather than going
      * through a driver. Back the whole span as plain RAM for the same reason
      * the NV2A aperture is backed: a read of zero is survivable, a fault is
@@ -3841,7 +3841,7 @@ table_mapped:
                  * the APU model does not implement -- it drops writes there
                  * and reads back 0. Trapping them bought nothing, and cost a
                  * fault on any access the MMIO decoder cannot emulate:
-                 * Burnout 3's DirectSound bulk-copies DSP memory with
+                 * one title's DirectSound bulk-copies DSP memory with
                  * rep movsd, which the lifter lowers to a host memcpy, and
                  * that faulted at 0xFE830B78 with no way to resume. Plain
                  * memory keeps what the title writes. */
@@ -3977,7 +3977,7 @@ table_mapped:
          * these mirrors are a generic emulation of the address wrap. When the
          * mapped size is large enough that a mirror would cover 0xF0000000,
          * the mirror wins the address and the tiled mapping fails with
-         * ERROR_INVALID_ADDRESS; Half-Life 2 then faults on its first surface
+         * ERROR_INVALID_ADDRESS; one title then faults on its first surface
          * write. The specific alias is worth more than one wrap mirror, so
          * skip any that would overlap it.
          *
@@ -4111,7 +4111,7 @@ table_mapped:
          * -- are one and the same memory. Here they cannot be: the XBE image
          * is loaded at its own VA in the RAM mapping, so aliasing the
          * contiguous window onto RAM would drop a title's pinned physical
-         * pools on top of its own code (Halo pins 3.4 MB at 0x61000, which is
+         * pools on top of its own code (one title pins 3.4 MB at 0x61000, which is
          * inside its image). The contiguous window therefore has separate
          * storage, and the question becomes which of the two the tiled
          * aperture should be a view of.
@@ -4119,7 +4119,7 @@ table_mapped:
          * It is the contiguous one. A tiled address is a GPU surface address
          * by construction, and GPU surfaces come from
          * MmAllocateContiguousMemory -- so the pairing that has to hold is
-         * tiled to contiguous. Against RAM instead, Half-Life 2's loader wrote
+         * tiled to contiguous. Against RAM instead, one title's loader wrote
          * every decoded video frame through 0xF1C63000 while D3D sampled the
          * texture at 0x81C63000, and the sampler read zeros: 1.8 billion black
          * pixels rasterised, perfectly, from an empty texture.
@@ -4196,7 +4196,7 @@ table_mapped:
  * store to 0x04000004 changes Xbox VA 4 without ever touching VA 4. Both a
  * page-protection watchpoint and a DR0 hardware watchpoint on VA 4 therefore
  * report nothing while the memory demonstrably changes -- which is exactly
- * what happened chasing Halo's fs:[4] corruption.
+ * what happened chasing one title's fs:[4] corruption.
  *
  * Debug aid, not part of normal startup: a title that legitimately writes
  * through a mirror will fault here too, and the fault address names the alias
@@ -4321,7 +4321,7 @@ void xbox_MemoryLayoutShutdown(void)
  * A MEM_RESERVE costs no memory on real hardware -- it takes address space out
  * of a 4 GB range, not pages out of the 64 MB the console has -- so titles
  * reserve far more than exists and commit a fraction. Satisfying that out of
- * the RAM heap does not work: Half-Life 2 asks for 128 MB and then 200 MB, and
+ * the RAM heap does not work: one title asks for 128 MB and then 200 MB, and
  * clamping those to what the heap can back left it sub-allocating across a
  * range it believed it owned, walking past the top of RAM and aliasing low
  * memory through the mirrors.
@@ -4500,7 +4500,7 @@ static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
 #define XBOX_THREAD_STACK_SIZE  (512 * 1024)
-/* The console sets no limit but memory. Eight was too few: Crimson Skies
+/* The console sets no limit but memory. Eight was too few: one title
  * starts ten workers, and the tenth ran inline on the main thread, which then
  * sat in that worker's request loop forever. The heap is the real bound;
  * this one only stops a runaway title from eating it whole. */
@@ -4517,7 +4517,7 @@ static int g_thread_stacks_used = 0;
  * per-thread data -- errno, the locale, and the bookkeeping _lock() uses to
  * decide who owns which lock.
  *
- * Half-Life 2 deadlocked on the last of those: two threads inside _lock(),
+ * One title deadlocked on the last of those: two threads inside _lock(),
  * each holding the CRT lock the other was waiting for, because "which thread
  * am I" was a single shared answer.
  *
@@ -4568,7 +4568,7 @@ uint32_t xbox_AllocThreadStack(void)
     /* From the heap, not from XBOX_STACK_BASE.
      *
      * The stack region begins at 0x00780000, which is fine only while the
-     * title's image ends below that. Half-Life 2's image runs to 0x009B68C0,
+     * title's image ends below that. One title's image runs to 0x009B68C0,
      * so the first thread stack (0x00780000..0x00800000) landed inside its
      * .rdata and .data: the worker spawned during engine init wrote its
      * frames over the game's own static data. Nothing faults -- the pages are
@@ -4619,7 +4619,7 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  * `VA & 0x0FFFFFFF` and reads the GPU's position back as `GET | 0x80000000`,
  * then compares the two. That holds for any address in this window and for
  * nothing in the general heap, whose position depends on what the title
- * reserved first -- Half-Life 2 reserves 128 MB and then 200 MB before D3D
+ * reserved first -- one title reserves 128 MB and then 200 MB before D3D
  * allocates its pushbuffer, which put the buffer at 0x15782000 and left the
  * engine comparing 0x857844C0 against it forever.
  *
@@ -4906,8 +4906,7 @@ int xbox_ContiguousFree(uint32_t va)
     {   /* Desktop: contiguous frees are honoured by default, as on the
          * console (RECOMP_CONTIG_RECLAIM=0 keeps them, the old behaviour).
          * They are every texture and vertex buffer a D3D title creates; one
-         * that frees a scene's and loads the next (Baldur's Gate: Dark
-         * Alliance, entering the tavern) ran the 64 MB out, its next
+         * that frees a scene's and loads the next (one title, entering the tavern) ran the 64 MB out, its next
          * CreateVertexBuffer failed and it read through the NULL buffer.
          * The general heap keeps RECOMP_HEAP_RECLAIM. */
         static int contig_reclaim = -1;
@@ -5106,7 +5105,7 @@ int xbox_PhysRamNamedAt(uint32_t pa)
  * the window's high-water mark, reads it as a guest address in the mirror. The
  * OHCI cannot read it there: its bounds check admits RAM only below the mapped
  * size, so without the wrap XAPI's pad report buffer (a heap block) got no
- * reports and Splinter Cell's pad was dead from the first menu. With no
+ * reports and one title's pad was dead from the first menu. With no
  * first mirror (a map too large for one) or RECOMP_PHYS_RAM_ALIAS=0 the name
  * is the identity and the record above decides, as before. */
 uint32_t xbox_PhysRamAlias(void)
@@ -5207,7 +5206,7 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
      * minimum of 4096 bytes so each allocation gets its own memory. */
     if (size < 16) size = 16;
 
-    /* Reuse a freed block first. Without this the heap only ever grows: Halo's
+    /* Reuse a freed block first. Without this the heap only ever grows: one title's
      * debug build allocates and releases heavily through init, exhausted all
      * 48 MB in 4,726 allocations, and its second D3D CreateDevice then failed
      * with E_OUTOFMEMORY -- which the title reports by clearing

@@ -41,7 +41,7 @@ extern "C" {
 #define XBOX_MAP_START          0x00000000
 
 /* Xbox physical memory. 64 MB is the retail default; debug/beta builds ship for
- * 128 MB devkits and allocate accordingly (Halo's cachebeta pre-allocates ~57 MB
+ * 128 MB devkits and allocate accordingly (one title's cachebeta pre-allocates ~57 MB
  * plus its debug arrays, which only fits on a devkit). Runtime-overridable via
  * xbox_SetTotalRam() before xbox_MemoryLayoutInit(); see g_xbox_total_ram. */
 #define XBOX_TOTAL_RAM          (64 * 1024 * 1024)  /* 64 MB (default) */
@@ -62,7 +62,7 @@ extern size_t g_xbox_total_ram;
  * addresses on a 26-bit bus -- so anything a title allocates above the mapped
  * range silently shares storage with low memory.
  *
- * Half-Life 2 needs this: its allocator sub-allocates past the top of RAM, and
+ * One title needs this: its allocator sub-allocates past the top of RAM, and
  * at 64 MB its first commit past the boundary (0x04F80000) aliases the base of
  * the live heap (0x00F80000). A CUtlRBTree element array landed at 0x0CB80000,
  * aliasing 0x00B80000, and its links were overwritten between one insert and
@@ -452,7 +452,7 @@ extern uint32_t g_xbox_stack_size;
  *
  * Per-thread, because a TIB is. It used to be one constant address for the
  * whole process, which meant every guest thread shared one SEH chain head
- * and -- through fs:[4] -- one CRT per-thread data block. Half-Life 2
+ * and -- through fs:[4] -- one CRT per-thread data block. One title
  * deadlocked on that: two threads in _lock() each holding the CRT lock the
  * other wanted, because the bookkeeping that decides who owns what was
  * shared between them.
@@ -485,13 +485,13 @@ int xbox_TiledRangeMapped(uint32_t va, uint32_t bytes);
  * Worker stack slices (host-tick-driven titles)
  * ================================================================
  *
- * A second way to drive a recompiled title, ported from the Burnout 3 fork as
- * the runtimes reunite (see docs/technical/burnout3-reunification.md).
+ * A second way to drive a recompiled title, ported from an earlier single-title fork as
+ * the runtimes reunite (see docs/technical/runtime-reunification.md).
  *
- * The default model (Halo, Crimson Skies) runs the game's entry routine inline
+ * The default model (most titles) runs the game's entry routine inline
  * and it drives its own main loop. Some titles instead return from their entry
  * after spawning an init thread, and expect the *host* to drive the per-frame
- * tick -- Burnout 3 is tick-driven, not main-loop-driven. To call recompiled
+ * tick -- one title is tick-driven, not main-loop-driven. To call recompiled
  * code from the host's own message-loop thread, that thread needs a guest stack
  * (its g_esp starts at 0), which is what a worker slice provides.
  *
@@ -529,7 +529,7 @@ int xbox_TiledRangeMapped(uint32_t va, uint32_t bytes);
  * arena above the heap looked tidy and was wrong: the guest CRT's own
  * bookkeeping never learns about that region, so realloc's block lookup
  * fails for a pointer in it and the copy is skipped -- a grown buffer
- * comes back empty with the old one still intact. Half-Life 2 loses a
+ * comes back empty with the old one still intact. One title loses a
  * 129-node CUtlRBTree that way, and the tree then self-cycles.
  *
  * Letting the ordinary heap serve the whole mapped range keeps every
@@ -609,7 +609,7 @@ uint32_t xbox_AllocThreadTib(void);
 void xbox_FreeThreadStack(uint32_t stack_top);
 
 /* Worker stack slices for host-tick-driven titles (see XBOX_WORKER_STACK_* and
- * docs/technical/burnout3-reunification.md). Additive; unused by default-model
+ * docs/technical/runtime-reunification.md). Additive; unused by default-model
  * titles. */
 int  xbox_worker_stack_alloc(void);   /* slice index, or -1 if none free */
 void xbox_worker_stack_free(int slot);
@@ -617,7 +617,7 @@ void   xbox_set_game_thread(void *h);  /* HANDLE, recorded for the host watchdog
 void  *xbox_thread_debug_handle(void); /* the game thread, or NULL under inline model */
 
 /* PsCreateSystemThreadEx behaviour. Default INLINE runs the first call as the
- * game (Halo, Crimson Skies). SPAWN makes every call a real thread so a
+ * game (most titles). SPAWN makes every call a real thread so a
  * host-tick-driven title's entry can return and let the host drive -- call
  * xbox_SetThreadMode(XBOX_THREAD_MODE_SPAWN) before the game starts. */
 #define XBOX_THREAD_MODE_INLINE 0

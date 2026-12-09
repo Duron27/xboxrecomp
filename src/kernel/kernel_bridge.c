@@ -130,13 +130,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
         return 1;
 #if defined(__linux__) || defined(__ORBIS__)
     /* The tiled / write-combined aperture: the contiguous window seen at
-     * 0xF0000000. XIII reads its intro movie straight into a buffer there,
+     * 0xF0000000. One title reads its intro movie straight into a buffer there,
      * and refusing it put up the "problem with the disc" screen. */
     if (xbox_TiledRangeMapped(va, bytes))
         return 1;
 #endif
     /* RECOMP_EXT_VMA: memory above the RAM mirrors is guest memory where the
-     * title committed it. Conker reads its first file into such a buffer, and
+     * title committed it. One title reads its first file into such a buffer, and
      * refusing it there put up the game's disc-error screen. */
     if (guest_vmem_active()) {
         uint64_t at = va;
@@ -225,7 +225,7 @@ static uint32_t kernel_data_va_for_ordinal(ULONG ordinal)
      *
      * This table had a whole block shifted. 17 (ExFreePool), 65
      * (IoCreateDevice), 327 (XeLoadSection) and 328 (XeUnloadSection) are all
-     * functions and were all being handed data addresses; Crimson Skies imports
+     * functions and were all being handed data addresses; one title imports
      * every one of them. In the other direction, the genuine exports at 16, 353,
      * 354, 355, 356 and 357 got no thunk at all, so a title reading
      * XboxLANKey or KeTimeIncrement read whatever the function fallback left.
@@ -296,7 +296,7 @@ static void kernel_data_init(void)
      * This is how a title receives a command line. XGetLaunchInfo reads the
      * page, takes LaunchDataType from its first dword, and copies 3072 bytes
      * from +0x400; a type of 3 means those bytes *are* the command line.
-     * Half-Life 2 does exactly that in sub_00596710, and falls back to the
+     * One title does exactly that in sub_00596710, and falls back to the
      * empty string at 0x00772EA7 when the call fails -- which is what a NULL
      * page produces, so the engine started with no arguments and no map.
      *
@@ -312,8 +312,8 @@ static void kernel_data_init(void)
         if (lf) {
             /* The page the previous image left before its quick reboot
              * (bridge_relaunch): on hardware it survives the reboot, and
-             * the new title's XGetLaunchInfo reads it. Morrowind's front end
-             * says "New game started" in it before booting morrowind.xbe. */
+             * the new title's XGetLaunchInfo reads it. One title's front end
+             * says "New game started" in it before booting its game image. */
             uint32_t page = xbox_HeapAlloc(0x1000, 4096);
             size_t n = 0;
             if (page) {
@@ -423,7 +423,7 @@ static void kernel_data_init(void)
             { KDATA_DISK_MODEL_STR,  KDATA_DISK_MODEL_BUF,  "XBOXRECOMP VIRTUAL HDD" },
             { KDATA_DISK_SERIAL_STR, KDATA_DISK_SERIAL_BUF, "XR0000000000" },
             /* XeImageFileName (ordinal 326). Declared but never filled in, so
-             * its Buffer held whatever was in the page -- Half-Life 2's CRT
+             * its Buffer held whatever was in the page -- one title's CRT
              * reads it while working out the running image's path, took the
              * uninitialised bytes as a char*, and dereferenced 0x68737572
              * (the ASCII "rush"). A disc-booted title's value looks like this. */
@@ -579,7 +579,7 @@ struct bridge_thread_start {
  * On the one-CPU console a new thread of the creator's priority does not run
  * until the creator blocks (a wait, a sleep, I/O, a yield) or its quantum
  * runs out. Titles create a thread and only then set up what it reads:
- * Crash Nitro Kart's job workers take "slot = count++" and wait on
+ * one title's job workers take "slot = count++" and wait on
  * event[slot], and the creator makes the events after CreateThread returns.
  * Started at once on a free host core, a worker waited on handle -1 and
  * crashed on its empty job slot. Each guest thread counts the kernel calls
@@ -1015,7 +1015,7 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
 
     /* CreateSuspended: the thread waits at the trampoline's gate until
      * NtResumeThread. XAPI's CreateThread(CREATE_SUSPENDED) fills in the new
-     * thread's data between the two; started at once, Morrowind's worker
+     * thread's data between the two; started at once, one title's worker
      * read that data before it was written and faulted on the PS4, where
      * the creator is slow enough to lose the race. */
     th = CreateThread(NULL, 0, bridge_thread_main, s,
@@ -1061,13 +1061,13 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
  *
  * INLINE (default): the first call IS the game starting -- run the routine
  * inline, inheriting register state, and it drives its own main loop forever.
- * This is what Halo and Crimson Skies need and the historical behavior.
+ * This is what most titles need and the historical behavior.
  *
  * SPAWN: the title's entry spawns an init thread and RETURNS, expecting the host
- * to drive the per-frame tick afterwards (Burnout 3 is tick-driven). Here the
+ * to drive the per-frame tick afterwards (one title is tick-driven). Here the
  * first call must spawn a real thread and return, so control comes back to the
  * host. Opt in with xbox_SetThreadMode before the game starts. See
- * docs/technical/burnout3-reunification.md. */
+ * docs/technical/runtime-reunification.md. */
 /* XBOX_THREAD_MODE_* and xbox_SetThreadMode are declared in xbox_memory_layout.h. */
 static int g_thread_mode = XBOX_THREAD_MODE_INLINE;
 void xbox_SetThreadMode(int mode) { g_thread_mode = mode; }
@@ -1149,7 +1149,7 @@ static void bridge_PsCreateSystemThreadEx(void)
                  *
                  * This used to run the routine synchronously and restore the
                  * caller's registers afterwards, which is fine only for a
-                 * worker that finishes. Halo's cache/file worker does not -- it
+                 * worker that finishes. One title's cache/file worker does not -- it
                  * blocks on an event waiting for requests, so CreateThread
                  * never returned and startup deadlocked before the main loop.
                  *
@@ -1242,7 +1242,7 @@ static void bridge_NtClose(void)
 
 /* A new contiguous block gets the protection asked for. A title may make its
  * own blocks read-only (MmSetAddressProtect), free them, and get the same
- * pages back: MechAssault crashed zeroing a fresh buffer whose pages it had
+ * pages back: one title crashed zeroing a fresh buffer whose pages it had
  * marked PAGE_READONLY before freeing them. The allocator makes the pages
  * writable before it zeroes them; this applies the requested protection. */
 static void contig_protect(uint32_t xbox_va, uint32_t size, uint32_t prot)
@@ -1280,7 +1280,7 @@ static void bridge_MmAllocateContiguousMemory(void)
  *
  * The kernel's own page allocator: whole pages, not the title's heap, and not
  * required to be physically contiguous. Titles use it for large buffers they
- * intend to keep -- Half-Life 2 takes one while loading a level, right after
+ * intend to keep -- one title takes one while loading a level, right after
  * it opens the .bsp.
  *
  * Unbridged this returned 0, and a NULL from an allocator is not a failure the
@@ -1334,7 +1334,7 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
     /*
      * A caller that constrains the range to exactly one allocation's worth is
      * demanding a specific physical address, not expressing a preference.
-     * Halo does this for its two big pools and asserts on the result
+     * One title does this for its two big pools and asserts on the result
      * (physical_memory_map.c:46) - XPhysicalAlloc passes lowest = the address
      * it wants and highest = lowest + size - 1, then requires
      * 0x80000000 | lowest back. Satisfying that from the heap fails the assert
@@ -1468,7 +1468,7 @@ static void bridge_NtAllocateVirtualMemory(void)
 
 #if defined(__linux__) && !defined(__ORBIS__) && !defined(XBOX_GUEST_TABLE)
     /* A large reservation with no base -- a heap growing its next segment
-     * (MechAssault reserves 1, 2, 4, 8 and 16 MB this way and commits a
+     * (one title reserves 1, 2, 4, 8 and 16 MB this way and commits a
      * fraction) -- goes to the tracked range, where it costs nothing until
      * committed, as on the console. In the bump heap below every reserved
      * byte is RAM: those 31 MB plus its contiguous pools ran past 64 MB and
@@ -1512,7 +1512,7 @@ static void bridge_NtAllocateVirtualMemory(void)
      * because real Xbox RAM wraps on a 26-bit address bus. So a guest that
      * sub-allocates past the top of RAM does not get fresh pages, it gets
      * low memory that something else already owns, and the two quietly
-     * share storage. Half-Life 2 put a CUtlRBTree element array at
+     * share storage. One title put a CUtlRBTree element array at
      * 0x0CB80000, which aliases 0x00B80000; other regions it took land
      * inside the live heap (0x05B80000 -> 0x01B80000).
      *
@@ -1546,7 +1546,7 @@ static void bridge_NtAllocateVirtualMemory(void)
          * commits from an unaligned point inside a segment and builds its new
          * free block from what comes back; left unrounded, that block came
          * out size 0 and the next allocation from it followed a null link
-         * (Morrowind, starting its second intro movie). */
+         * (one title, starting its second intro movie). */
         {
             uint32_t pb = base_hint & ~0xFFFu;
             uint64_t pe = ((uint64_t)base_hint + size + 0xFFFu) & ~(uint64_t)0xFFFu;
@@ -1571,7 +1571,7 @@ static void bridge_NtAllocateVirtualMemory(void)
      * fraction of it. Our heap is a bump allocator that commits everything it
      * hands out, so a large reserve asks for RAM that does not exist.
      *
-     * Half-Life 2's XBE header sets PeHeapReserve to 128 MB, and its CRT
+     * One title's XBE header sets PeHeapReserve to 128 MB, and its CRT
      * reserves exactly that during RtlCreateHeap. Failing it returned
      * STATUS_NO_MEMORY, RtlCreateHeap returned 0, and CRT init aborted before
      * main -- on a console with 64 MB, asking for 128 MB is normal, not an
@@ -1596,7 +1596,7 @@ static void bridge_NtAllocateVirtualMemory(void)
          * space above RAM, where it costs no heap and the pages are distinct.
          *
          * Clamping instead -- handing back a fraction of what was asked for --
-         * is what broke Half-Life 2. It reserves 128 MB and then 200 MB, got
+         * is what broke one title. It reserves 128 MB and then 200 MB, got
          * 32 MB and 12.5 MB, and then sub-allocated across the range it
          * believed it owned. That walks past the top of RAM, where the mirrors
          * alias low memory, so its containers quietly shared storage with the
@@ -1665,7 +1665,7 @@ static void bridge_NtAllocateVirtualMemory(void)
  *     cmp  mbi.BaseAddress, requested ; jne fail
  *     cmp  mbi.State, MEM_FREE        ; je  fail
  *
- * and returns 0 on any of those. On Half-Life 2 that null heap propagated
+ * and returns 0 on any of those. On one title that null heap propagated
  * silently through the rest of CRT init.
  *
  * Guest MEMORY_BASIC_INFORMATION, 32-bit, 28 bytes:
@@ -1977,7 +1977,7 @@ static void bridge_NtFreeVirtualMemory(void)
 /* ── FscGetCacheSize (35) / FscSetCacheSize (37) ───────────
  *
  * The Xbox filesystem cache, sized in 4 KB pages. A title that streams from a
- * pack file resizes it around the work: Half-Life 2's pack scanner
+ * pack file resizes it around the work: one title's pack scanner
  * (sub_0041E650) reads the current size, sets 1 MB for the scan, and puts the
  * old value back when it is done.
  *
@@ -2084,7 +2084,7 @@ static void bridge_ExQueryNonVolatileSetting(void)
 /* Xbox 360: no exec, so the quick reboot is XAM relaunching this same XEX
  * (xsdk_launch). The new XBE's path and the launch data page go along as
  * XAM launch data, at most 1020 bytes: the page is 4 KB but mostly zeros
- * (Morrowind writes its path and "New game started"), so only its non-zero
+ * (one title writes its path and "New game started"), so only its non-zero
  * spans are sent. Layout, decoded by xbeloader main.c (xsdk_take_relaunch):
  *   "XBLP", u16 path length, path,
  *   then spans { u16 offset, u16 length, bytes }, ended by offset 0xFFFF. */
@@ -2736,7 +2736,7 @@ static void bridge_KeWaitForSingleObject(void)
 
 /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
 /*
- * The synchronous sibling of ...Ex. Halo's synchronous ReadFile issues the read
+ * The synchronous sibling of ...Ex. One title's synchronous ReadFile issues the read
  * and then waits on its completion event through this; unbridged it fell to the
  * "return 0" default (STATUS_SUCCESS = "already signalled"), so the read handshake
  * completed before the data arrived and the UI-map precache never made progress.
@@ -2754,7 +2754,7 @@ static void bridge_NtWaitForSingleObject(void)
 }
 
 /* ── NtClearEvent (ordinal 186) ──────────────────────────── */
-/* Resets an event to non-signalled. Halo clears the read-completion event
+/* Resets an event to non-signalled. One title clears the read-completion event
  * before each async map read; a no-op here left the event stuck signalled. */
 static void bridge_NtClearEvent(void)
 {
@@ -2764,7 +2764,7 @@ static void bridge_NtClearEvent(void)
 
 /* ── NtSetEvent (ordinal 225) ────────────────────────────── */
 /* Signals an event and optionally returns its previous state. Unbridged it
- * no-op'd, so a producer's "work ready" signal never landed -- Halo's map-copy
+ * no-op'd, so a producer's "work ready" signal never landed -- one title's map-copy
  * worker thread then slept forever in WaitForSingleObject on the decompress
  * context's go-event and only the first 14 KB of the map ever loaded. */
 static void bridge_NtSetEvent(void)
@@ -2790,7 +2790,7 @@ static void bridge_NtPulseEvent(void)
 /*
  * Unbridged, this fell through to the "no bridge, returning 0" default -- and 0
  * is STATUS_SUCCESS, so every wait returned instantly as though the object were
- * already signalled. Halo's main loop then spun: 91 million calls in 100
+ * already signalled. One title's main loop then spun: 91 million calls in 100
  * seconds, no blocking, no progress. A wait that always succeeds is worse than
  * one that always fails, because it looks like the game is running.
  */
@@ -2827,7 +2827,7 @@ static void bridge_NtWaitForSingleObjectEx(void)
  *                                     BOOLEAN Alertable,
  *                                     PLARGE_INTEGER Timeout);
  *
- * Six, not five: WaitMode sits between WaitType and Alertable. Half-Life 2's
+ * Six, not five: WaitMode sits between WaitType and Alertable. One title's
  * own call site settles it -- sub_0059BE0F pushes six dwords before the
  * thunk (esi, eax, ebx, 1, [ebp+0x18], edi) and the callee is expected to pop
  * them all.
@@ -2845,7 +2845,7 @@ static void bridge_NtWaitForSingleObjectEx(void)
  * the bridge wrapper was missing, so the thunk fell through to the fallback
  * and returned 0 -- STATUS_SUCCESS, meaning 'object 0 is signalled'. A wait
  * that always reports signalled turns a blocking wait into a busy loop, which
- * is exactly what Half-Life 2 does after spawning its first worker: the main
+ * is exactly what one title does after spawning its first worker: the main
  * thread spins in a CUtlLinkedList walk making no indirect calls at all.
  *
  * Handles is a guest array of tokens, so each has to be resolved
@@ -2893,7 +2893,7 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
 
 /*
  * Takes an Xbox VA, so the native pointer has to be formed before the query --
- * an unbridged 0 return reads as PAGE_NOACCESS. Halo walks all 22 MB of its
+ * an unbridged 0 return reads as PAGE_NOACCESS. One title walks all 22 MB of its
  * physical memory map asserting every page is PAGE_READWRITE
  * (physical_memory_map.c:77), so a zero here stops startup on the first page.
  */
@@ -2919,7 +2919,7 @@ static void bridge_MmQueryAddressProtect(void)
  * lpOverlapped is the IO_STATUS_BLOCK pointer: an NT OVERLAPPED begins with
  * Internal/InternalHigh, which is exactly a IO_STATUS_BLOCK, so the title's
  * OVERLAPPED and the block it handed to NtReadFile are the same address.
- * Halo's cache_files_windows completion relies on that -- it reads its own
+ * One title's cache_files_windows completion relies on that -- it reads its own
  * field at lpOverlapped+0x10 and sets the flag the setup loop polls.
  */
 /* Guest code a kernel call runs on the caller's own thread (an APC, an
@@ -2986,7 +2986,7 @@ static void bridge_NtUserIoApcDispatcher(void)
 
 /* ── KeDelayExecutionThread (ordinal 99) ─────────────────── */
 /* Unbridged this returned instantly, turning every "sleep and retry" in the
- * title into a hot spin. Halo's cache-partition setup retries this way. */
+ * title into a hot spin. One title's cache-partition setup retries this way. */
 static void bridge_KeDelayExecutionThread(void)
 {
     uint32_t wait_mode    = STACK_ARG(0);
@@ -3136,7 +3136,7 @@ static void bridge_PsTerminateSystemThread(void)
      * This does not return on hardware. Returning was survivable while every
      * thread ran on the host's main thread, but a spawned worker that returns
      * here falls off the end of its start routine and into whatever bytes
-     * follow -- Halo's input worker landed on an int 3, and the resulting
+     * follow -- one title's input worker landed on an int 3, and the resulting
      * breakpoint took down the whole process while the main thread was still
      * inside input_initialize.
      *
@@ -3179,7 +3179,7 @@ static void bridge_HalReadSMCTrayState(void)
  * interrupt service routine is expected to do almost nothing except mask the
  * source and queue a DPC, so with this missing every driver that follows the
  * normal pattern acknowledges its interrupt and then does none of the work.
- * Half-Life 2's USB stack does exactly that -- its ISR masks the master
+ * One title's USB stack does exactly that -- its ISR masks the master
  * interrupt enable and queues here, and the enumeration it should have started
  * lives entirely in the deferred routine.
  *
@@ -3542,7 +3542,7 @@ static int kernel_call_isr(uint32_t vector)
  * The D3D8 library linked into a title installs an ISR for this and then waits
  * on it. Nothing ever raised it, so a title whose frame loop waits for vblank
  * rather than polling stops after its first clear -- which is exactly where
- * Half-Life 2's loader stops, with its videos open, its 23 MB of UI textures
+ * one title's loader stops, with its videos open, its 23 MB of UI textures
  * loaded, and no second frame.
  *
  * The ISR reads the NV2A's own interrupt status to decide whether the
@@ -3997,10 +3997,10 @@ static void kernel_vblank_raise(void)
  * interrupt handler for something: the GPU stops at the method, latches it
  * in PGRAPH's trap registers, raises its interrupt and holds the FIFO until
  * the handler writes PGRAPH_FIFO (0x400720) = 1. D3D's service routine
- * (Morrowind 0x00340330) reads PGRAPH_INTR, TRAPPED_ADDR, NSOURCE and
+ * (one title 0x00340330) reads PGRAPH_INTR, TRAPPED_ADDR, NSOURCE and
  * TRAPPED_DATA, and for method 0x100 runs software method (data & 0x1F).
  * Method 5 sets the device event D3D sleeps on when the GPU is far behind
- * (Morrowind 0x0033C660, an infinite wait): with no trap, the first time
+ * (one title 0x0033C660, an infinite wait): with no trap, the first time
  * the title got that far ahead of the GPU it waited for ever -- its loading
  * screen froze at the first background change.
  *
@@ -4451,7 +4451,7 @@ int xbox_DpcDrainHere(void)
  * Initializes a DPC object. The Xbox KDPC is 0x1C (28) bytes: Type(2)
  * Inserted(1) pad(1) DpcListEntry(8) DeferredRoutine DeferredContext
  * SystemArgument1 SystemArgument2. Writing past it clobbers whatever the
- * title placed next (Conker's DirectSound keeps its global object pointer
+ * title placed next (one title's DirectSound keeps its global object pointer
  * immediately after its KDPC).
  */
 static void bridge_KeInitializeDpc(void)
@@ -4485,7 +4485,7 @@ static void bridge_KeInitializeDpc(void)
  * that interrupt, so these exist to let initialisation complete rather than to
  * deliver anything.
  *
- * KeConnectInterrupt reports success: reporting failure sends Halo's
+ * KeConnectInterrupt reports success: reporting failure sends one title's
  * rasterizer down an error path during preinitialize, and the goal is to get
  * past setup, not to pretend the hardware is broken.
  *
@@ -4654,7 +4654,7 @@ static void bridge_KeInitializeTimerEx(void)
  * These used to return FALSE and do nothing, on the grounds that timers were
  * not needed for basic execution. They are needed for more than that: a driver
  * that polls its hardware does it from a timer DPC, and one that never fires
- * is a state machine that never advances. Half-Life 2's USB stack sets one up
+ * is a state machine that never advances. One title's USB stack sets one up
  * during XInitDevices and enumerates from it.
  *
  * A due time is in 100 ns units, negative for relative and positive for an
@@ -5175,7 +5175,7 @@ static HANDLE bridge_read_handle(uint32_t va)
  *
  * NtSetInformationFile and friends take the handle by value, but were calling
  * bridge_read_handle on it -- dereferencing the token as if it were an address.
- * Halo created its save file successfully and then failed the very next call,
+ * One title created its save file successfully and then failed the very next call,
  * which surfaced as "couldn't open or create saved game file". */
 static HANDLE bridge_resolve_handle(uint32_t token)
 {
@@ -5366,7 +5366,7 @@ static NTSTATUS bridge_create_file_impl(
  * Unbridged this returned 0 and wrote nothing, so every path a title built
  * this way arrived at NtCreateFile as a null Buffer and failed with
  * STATUS_OBJECT_PATH_NOT_FOUND -- which looks like a missing file rather than
- * a missing bridge. Halo builds its map paths exactly this way.
+ * a missing bridge. One title builds its map paths exactly this way.
  */
 /* -- RtlEqualString (ordinal 279, 3 args) ----------------
  * BOOLEAN RtlEqualString(PSTRING String1, PSTRING String2, BOOLEAN CaseInSens)
@@ -5516,7 +5516,7 @@ static void bridge_NtOpenFile(void)
  *
  * Both bridges below do the I/O synchronously, and used to drop args 1-3
  * (Event, ApcRoutine, ApcContext) on the floor. A title that issues an async
- * request and waits alertably for the completion then waits forever: Halo's
+ * request and waits alertably for the completion then waits forever: one title's
  * cache-partition setup does exactly that, gives up after its 5-second SleepEx,
  * and asserts "setup for new cache file failed (#0)".
  *
@@ -5525,7 +5525,7 @@ static void bridge_NtOpenFile(void)
  * The data really is ready by then, so the observable result matches; a title
  * that depends on the APC *not* having run yet would notice, and Fallout:
  * Brotherhood of Steel does (see bridge_run_io_apcs). Deferral made no
- * difference to Halo's map streamer (it still issues one 14 KB batch and
+ * difference to one title's map streamer (it still issues one 14 KB batch and
  * stops), so it stays opt-in until the other titles have been checked.
  */
 recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
@@ -5533,7 +5533,7 @@ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
                             uint32_t iostatus)
 {
-    /* The APC can be game code or a kernel export. Halo's XAPI passes the
+    /* The APC can be game code or a kernel export. One title's XAPI passes the
      * latter -- 0xFE0000FC, one of our own synthetic thunk VAs -- so the recomp
      * dispatch correctly fails to find it and the kernel fallback is the one
      * that matters. Checking only recomp_lookup left it undelivered. */
@@ -5858,7 +5858,7 @@ static void bridge_NtReadFile(void)
      * identical from inside the title -- the first bytes settle it. */
     /* RECOMP_READ_LOG=1 only: a line and an fflush per read cost more than
      * the read on the 360, where stderr is a file on the disk and a UDP
-     * packet -- Morrowind's main thread spent ~3/4 of its loading screen in
+     * packet -- one title's main thread spent ~3/4 of its loading screen in
      * NtReadFile, reading its 4 KB chunks (15,000 lines in a few minutes). */
     static int read_log = -1;
     if (read_log < 0) {
@@ -6162,7 +6162,7 @@ static void bridge_NtQuerySymbolicLinkObject(void)
      *
      * Reporting STATUS_SUCCESS with an untouched output buffer is the same
      * defect that left ordinal 215 unrouted: the caller believes it has a
-     * device path and parses whatever was already in that memory. Half-Life 2
+     * device path and parses whatever was already in that memory. One title
      * does exactly that -- it walked uninitialised bytes and dereferenced
      * 0x68737572, the ASCII "rush", as a pointer. That only looked survivable
      * because the RAM mirrors happened to back the address; with a mapping
@@ -6406,8 +6406,7 @@ static void bridge_NtFsControlFile(void)
      * _UNLOCK_VOLUME 0x9001C, _DISMOUNT_VOLUME 0x90020) succeed on the
      * console's kernel for an open volume. XAPI dismounts the utility
      * partition before it formats it (XMountUtilityDrive), and refused,
-     * the title went to the dashboard's memory screen instead: Crimson
-     * Skies. The host keeps no mounted state to drop, so there is nothing
+     * the title went to the dashboard's memory screen instead: one title. The host keeps no mounted state to drop, so there is nothing
      * to do but say yes. */
     if (fsctl == 0x90018u || fsctl == 0x9001Cu || fsctl == 0x90020u) {
         bridge_write_iostatus(ios_va, 0, 0);
@@ -6491,7 +6490,7 @@ static void bridge_ObReferenceObjectByHandle(void)
     /* A handle asked for as a thread that names no thread is not one: the
      * kernel says STATUS_INVALID_HANDLE and stores no object. XAPI's
      * GetExitCodeThread tests the status and then reads the thread object,
-     * so a success with a null object faulted it -- Morrowind asks for its
+     * so a success with a null object faulted it -- one title asks for its
      * finished loader thread's exit code with the handle it set to -1. */
     if (obj_type == XBOX_KERNEL_DATA_BASE + KDATA_THREAD_OBJ_TYPE
         || handle == 0 || handle == 0xFFFFFFFFu) {
@@ -6604,7 +6603,7 @@ static void bridge_dispatch_exception(uint32_t record)
      * unwinds to the catching frame and links the saved record back on top
      * (saved->Next = fs:[0]; fs:[0] = saved). Without ours the saved record
      * was the catching frame itself, which then pointed at itself, and the
-     * next throw from inside the catch block (XIII's, at its first missing
+     * next throw from inside the catch block (one title's, at its first missing
      * save file) found a broken chain and no handler. Its handler is 0, so
      * both walkers here step over it, as NT's nested-exception handler
      * hands the search on. */
@@ -6747,7 +6746,7 @@ static void bridge_generic_stub(void)
 
 
 /* ══════════════════════════════════════════════════════════════════════════
- * Wrappers for the ordinals Halo 2276's thunk table binds but the bridge did
+ * Wrappers for the ordinals one title's thunk table binds but the bridge did
  * not route. Every one of these already had a working xbox_* implementation in
  * src/kernel/*.c; only the wrapper that moves arguments off the simulated stack
  * was missing, so each call was silently a no-op returning 0.
@@ -11865,7 +11864,7 @@ static bridge_func_t bridge_for_ordinal(ULONG ordinal)
     case 100: return bridge_KeDisconnectInterrupt;
     /* Routed: thread base priority, queried and set. Neither allocates,
      * frees, nor returns a pointer -- each takes a thread handle and a
-     * LONG. Half-Life 2 calls both while starting its worker threads,
+     * LONG. One title calls both while starting its worker threads,
      * and unbridged they returned 0, so every thread read its own base
      * priority as 0 and any priority the title set was discarded. */
     case 124: return bridge_KeQueryBasePriorityThread;
@@ -11878,7 +11877,7 @@ static bridge_func_t bridge_for_ordinal(ULONG ordinal)
      * correct marshalling for its one address argument, and it writes nothing
      * through it.
      *
-     * Half-Life 2 calls both during C++ static initialisation. Unbridged they
+     * One title calls both during C++ static initialisation. Unbridged they
      * returned 0 without stalling or locking anything -- harmless in isolation,
      * but they are exactly the kind of silent no-op that makes a later failure
      * unattributable. */
@@ -11909,7 +11908,7 @@ static bridge_func_t bridge_for_ordinal(ULONG ordinal)
      * allocates, frees, or hands back a host pointer -- which is what
      * disqualified IoCreateDevice and ExFreePool.
      *
-     * Halo 2276 calls this immediately before its first camera frustum build;
+     * One title calls this immediately before its first camera frustum build;
      * unbridged it returned 0 (STATUS_SUCCESS) without resuming anything, so a
      * thread the title had created suspended never started. */
     case 224: return bridge_NtResumeThread;
@@ -12534,7 +12533,7 @@ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va)
  * header's KernelImageThunkAddress), so xbox_MemoryLayoutInit() parses the
  * real address out of the binary and overrides it here.
  *
- * Halo build 2276 puts it at 0x00253090 against the default's 0x0036B7C0 --
+ * One title puts it at 0x00253090 against the default's 0x0036B7C0 --
  * without the override the bridge patches ordinals into whatever happens to
  * live at the wrong address and every kernel call goes somewhere arbitrary.
  */
@@ -12681,12 +12680,12 @@ void xbox_kernel_bridge_init(void)
      * Thunk entries below the header-declared base.
      *
      * KernelImageThunkAddress points at the main import run, but the linker can
-     * emit further runs just before it, separated by a NULL. Halo has three at
+     * emit further runs just before it, separated by a NULL. One title has three at
      * base-0x10 (ordinals 52, 51 and 5). Those stay unpatched, so game code
      * doing "mov ebx,[thunk]; call ebx" jumps to the raw 0x8000xxxx marker
      * instead of a kernel function. The indirect call cannot resolve it, yields
      * 0, and a caller looping until it sees an error code never sees one - in
-     * Halo that hung main() in a file-enumeration loop before it reached any
+     * one title that hung main() in a file-enumeration loop before it reached any
      * initialisation.
      *
      * Only entries still carrying the ordinal marker are touched, so scanning

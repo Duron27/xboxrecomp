@@ -50,7 +50,7 @@
 /* math.h is load-bearing, and its absence was invisible.
  *
  * The lifter emits sqrt() and fabs() for fsqrt/fabs -- 146 of them in one of
- * Halo's nine chunks alone -- and now sin/cos/tan/atan2/log2/exp2/fmod for the
+ * one title's nine chunks alone -- and now sin/cos/tan/atan2/log2/exp2/fmod for the
  * x87 transcendentals. With no declaration in scope, C89 implicit declaration
  * makes every one of them return `int`: the caller reads EAX instead of XMM0 and
  * gets garbage, then converts that garbage to double. Vector normalisation is
@@ -178,7 +178,7 @@ extern uint32_t g_xbox_code_hi;
 /* Per-thread register state.
  *
  * These started as plain globals, which works exactly as long as one thread
- * runs recompiled code. Halo is the first title to create real workers (its
+ * runs recompiled code. One title is the first title to create real workers (its
  * cache/file loader), and the runtime papered over that by running every worker
  * synchronously inside PsCreateSystemThreadEx -- so a worker that blocks
  * waiting for work never returns and startup deadlocks.
@@ -328,7 +328,7 @@ extern RECOMP_TLS uint32_t g_mxcsr;
  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
  * Xbox runs with -- rounds every arithmetic result to float. A title that
  * compares a freshly computed value against the same value stored as a float
- * relies on that: Burnout 3's sorted draw list re-inserts a node by walking
+ * relies on that: one title's sorted draw list re-inserts a node by walking
  * while `v > next` / `v < prev`, and with v left at double precision it sits
  * between its own stored copy and a neighbour and walks back and forth
  * forever, which froze every race at the start line.
@@ -1327,7 +1327,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
  * every caller's.
  *
  * That failure is invisible at the crash site: the caller carries on with a
- * wrong loop cursor and simply does less work. Half-Life 2's C++ static
+ * wrong loop cursor and simply does less work. One title's C++ static
  * initialiser walks 5,305 constructors with esi as the cursor and edi as the
  * limit; a single callee returning with those changed ended the walk early and
  * left Source with no registered interfaces, with no error anywhere.
@@ -1347,8 +1347,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va);
  * Generated code emits a direct call as a plain C call to the symbol, with no
  * macro to hook, so a direct callee that clobbers these registers is invisible
  * here. That matters more than it sounds -- CRT and static-initialiser paths
- * are almost entirely direct calls, so this found nothing at all on Half-Life
- * 2's static init, where the clobber demonstrably exists. It is the right tool
+ * are almost entirely direct calls, so this found nothing at all on one title's static init, where the clobber demonstrably exists. It is the right tool
  * for vtable-dispatch-heavy code and the wrong one for early boot.
  */
 #ifdef RECOMP_ABI_CHECK
@@ -2079,7 +2078,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
  * The lifter used to emit a bare "TODO: mnemonic" C comment at such a site,
  * and a comment is a no-op: the instruction vanished, the guest carried
  * on, and nothing at runtime could say the site had been reached. Wreckless
- * died inside RtlAllocateHeap because `bsf` was a comment; Half-Life 2 painted
+ * died inside RtlAllocateHeap because `bsf` was a comment; one title painted
  * its intro red because `cvtpi2ps` was. Each was found by working backwards
  * from a subsystem failure that had nothing to do with the cause.
  *

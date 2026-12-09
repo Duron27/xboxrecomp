@@ -67,7 +67,7 @@ static const path_rule s_rules[] = {
     { "\\Device\\Harddisk0\\Partition1\\UDATA", 2, "\\UDATA",  "/UDATA"      },
     { "\\Device\\Harddisk0\\Partition1\\TDATA", 2, "\\TDATA",  "/TDATA"      },
     /* E:\CACHE is the title's own scratch on the console's hard disk, and it
-     * writes there: Burnout 3 opens CACHE\LocalCache00.bin and
+     * writes there: one title opens CACHE\LocalCache00.bin and
      * LocalCache08.bin with FILE_OPEN_IF. Under the Partition1 rule below
      * those landed in the game dir, so every run wrote into the extracted
      * game files and all save dirs shared one cache. It goes with the saves,
@@ -471,7 +471,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     WCHAR save_base[MAX_PATH];
 
-    /* The fallbacks used to name Burnout 3 specifically, so any other title
+    /* The fallbacks used to name one title specifically, so any other title
      * that passed NULL silently pointed its game dir and its saves at another
      * game's folders. Generic now -- a caller that wants a title-specific
      * location should pass one. */
@@ -517,7 +517,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     /* Create the save-side directories. T:/U:/Z: map into subdirectories of
      * save_dir, and a title that opens a file there with a create disposition
      * fails if the parent does not exist -- which reads as "cannot create save
-     * file" and sends the title down its init-failure path. Halo asserts
+     * file" and sends the title down its init-failure path. One title asserts
      * exactly that at saved games/game_state_xbox.c:97 and then unwinds,
      * clearing global_d3d_device on the way out, so a missing directory
      * surfaces as a graphics failure.
@@ -860,8 +860,8 @@ static void fold_case(char *path, size_t keep)
         /* An empty component (a doubled separator) is not a name nothing
          * matches. Stopping there left everything after it spelled as the
          * title asked: Z: linked to \Device\Harddisk0\Partition5 translates
-         * to Cache//..., and Morrowind's FILE_OPEN_IF of morrowind.esm.map
-         * created an empty twin beside Morrowind.esm.map and read it. */
+         * to Cache//..., and one title's FILE_OPEN_IF of data.esm.map
+         * created an empty twin beside Data.esm.map and read it. */
         while (*comp == '/')
             comp++;
     }

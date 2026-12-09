@@ -4,7 +4,7 @@
  * E: is \Device\Harddisk0\Partition1. Most of it maps to the game dir, since
  * a title may read its own assets through it, but the directories a title
  * writes -- UDATA and TDATA (saves) and CACHE (scratch) -- must land under
- * the user-data root. Burnout 3 opens E:\CACHE\LocalCache00.bin and
+ * the user-data root. One title opens E:\CACHE\LocalCache00.bin and
  * LocalCache08.bin with FILE_OPEN_IF; while CACHE fell through to the
  * Partition1 rule, every run wrote them into the user's dump. CACHE maps to
  * TitleCache, not CACHE, since Z: and Partition3-5 (the cache partitions
@@ -259,7 +259,7 @@ static void test_save_dir_root(void)
     set_env("RECOMP_SAVE_DIR", g_user);
     xbox_path_init(g_game, g_save);
 
-    /* Burnout 3's exact spelling: lower-case "partition1". */
+    /* One title's exact spelling: lower-case "partition1". */
     snprintf(want, sizeof want, "%s" SEP "TitleCache" SEP "LocalCache00.bin", g_user);
     expect("\\Device\\Harddisk0\\partition1\\CACHE\\LocalCache00.bin", want,
            "partition1\\CACHE (B3's case) goes to <user>/TitleCache");

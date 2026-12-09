@@ -315,7 +315,7 @@ static inline int adpcm_decode_block(int16_t *outbuf, const uint8_t *inbuf,
         *outbuf++ = pcmdata[ch] = (int16_t)(inbuf[0] | (inbuf[1] << 8));
         /* The fourth header byte is RESERVED, not validated: the MCPX does not
          * refuse a block over it, and titles ship blocks where it is non-zero
-         * (Jet Set Radio Future ends every ADPCM buffer in a 0x08 pad, and
+         * (one title ends every ADPCM buffer in a 0x08 pad, and
          * 3.5-4.4% of its blocks were silenced by this test). The step index
          * is clamped for the same reason -- and it must be clamped, not
          * trusted, because step_table has 89 entries. Refusing either returned

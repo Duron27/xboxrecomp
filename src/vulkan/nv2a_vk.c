@@ -131,7 +131,7 @@ typedef struct {
     /* This surface's scale: V.scale for one at least the display's size,
      * 1 for a title's small off-screen targets (64x64 ripple simulations,
      * 128x128 maps). Those are where the console's exact pixel rules
-     * matter -- Morrowind's ripples ping-pong through texture reads, and at
+     * matter -- one title's ripples ping-pong through texture reads, and at
      * 2x a quad edge through a pixel centre half-covered their edge texels
      * and the water grid came back -- and smoothing them shows nothing. */
     uint32_t sc, sc_log;
@@ -183,7 +183,7 @@ typedef struct {
     VkImageView copy_view;
     VkImageView copy_sview;     /* the copy's stencil aspect, for the packed view */
     /* A colour-format texture on this buffer reads the depth buffer's raw
-     * bytes (Conker's depth glow: LIN_R8G8B8A8 over Z24S8). The packed image
+     * bytes (one title's depth glow: LIN_R8G8B8A8 over Z24S8). The packed image
      * holds what guest memory would: (depth24 << 8 | stencil) per texel at
      * guest size, decoded as that colour format. */
     VkImage pk_img;
@@ -1472,7 +1472,7 @@ static int init_device(void)
 #if defined(__XSDK__)
     {
         /* Cache compiled Xenos shader microcode on disk so s_vs_ffp (32s cold)
-         * and Morrowind's vertex/combiner shaders load in milliseconds on
+         * and one title's vertex/combiner shaders load in milliseconds on
          * subsequent boots and quick reboots. */
         extern void v4x_set_shader_cache(const char *directory);
         v4x_set_shader_cache("game:\\shadercache");
@@ -2044,7 +2044,7 @@ static int get_surf(const Nv2aSurface *ns)
              * Memory holds what each draw wrote, in the layout it was drawn
              * with: write the pixels back in the old layout, then reload
              * the image from memory read in the new one. Keeping only the
-             * latest layout wrote everything back in it -- Morrowind draws
+             * latest layout wrote everything back in it -- one title draws
              * its 64x64 save thumbnail switching between the two, ends on
              * linear, and copies the target raw into a texture it
              * compresses as swizzled: scrambled blocks. */
@@ -2137,7 +2137,7 @@ static int get_zsurf(uint32_t va, uint32_t w, uint32_t h, uint32_t sc)
         z = &V.zsurfs[i];
         /* One depth image per guest buffer AND render scale. A title that
          * keeps its 640x480 depth buffer bound while it draws into a 32x32
-         * target (Conker's light probes, between the characters and the
+         * target (one title's light probes, between the characters and the
          * glows) asks for it at scale 1, the scene at 2: matching on the
          * address alone threw the scene's depth away and made it again,
          * cleared, each time -- and everything drawn after showed through
@@ -2165,7 +2165,7 @@ static int get_zsurf(uint32_t va, uint32_t w, uint32_t h, uint32_t sc)
         if (V.nzsurfs == MAX_ZSURFS) {
             /* Full: recycle the one bound longest ago. Refusing instead
              * dropped every draw into each render target made after the
-             * eighth (Morrowind: a Load Game screen's thumbnails used them
+             * eighth (one title: a Load Game screen's thumbnails used them
              * up, then its water reflection and inventory portrait never
              * drew). Depth is not kept in guest memory, so nothing is
              * written back; a title that comes back to it finds it cleared,
@@ -2313,7 +2313,7 @@ static uint64_t hash_bytes_mul(const uint8_t *p, size_t n)
  * only tell "changed since last time" within one run (nothing keeps them), and
  * a sum of sums sees any change of a word as well as words moved within a
  * lane. On the Xenon a 64-bit multiply is slow and the multiply chain above
- * costs ~9 ms a frame in Morrowind's menu (texture hash ~350 + surface hash
+ * costs ~9 ms a frame in one title's menu (texture hash ~350 + surface hash
  * ~195 ms per 60 frames, console log 2026-12-01). RECOMP_HASH_BENCH=1 compares. */
 static uint64_t hash_bytes_fl(const uint8_t *p, size_t n)
 {
@@ -2447,7 +2447,7 @@ static VkImageView surface_as_texture(const Nv2aTexture *t)
         Surf *s = &V.surfs[i];
         VkImageCopy c;
         /* Linear A8R8G8B8 / X8R8G8B8 / R5G6B5, or their swizzled forms
-         * (0x06 / 0x07 / 0x05): a swizzled render target -- Morrowind's
+         * (0x06 / 0x07 / 0x05): a swizzled render target -- one title's
          * water reflection -- read through guest memory came back as the
          * linear write-back decoded as swizzled, scrambled blocks. The
          * surface's own image has no layout to get wrong. Addresses are
@@ -3476,7 +3476,7 @@ static VkPipeline get_pipe(const PipeKey *k, VkRenderPass rp, int has_depth)
     if (has_depth) {
         /* Depth is written only while it is tested, as on the console:
          * D3D turns ZENABLE off with the test bit alone and leaves
-         * DEPTH_MASK (ZWRITEENABLE) on. Written regardless, Simpsons' 2D
+         * DEPTH_MASK (ZWRITEENABLE) on. Written regardless, one title's 2D
          * screens filled its depth buffer with 0 and the intro movies,
          * drawn tested at 0.004, never showed -- 30 s of black. */
         ds.depthTestEnable = k->depth_test ? VK_TRUE : VK_FALSE;
@@ -3653,7 +3653,7 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
         ca[n].colorAttachment = 0;
         /* The clear value is a pixel of the surface's own format (xemu
          * pgraph_get_clear_color). On a 16-bit target, 0x0000FFFF is white;
-         * read as ARGB it was cyan, and Conker's light maps, cleared so and
+         * read as ARGB it was cyan, and one title's light maps, cleared so and
          * multiplied over the scene, took the red out of it: a green lobby. */
         float *cv = ca[n].clearValue.color.float32;
         switch (ns->color_format) {
@@ -4126,7 +4126,7 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
                         &gf_cmp_mask, gf_offs, gf_strides, gf_konst)) {
         /* Snapshot: the arrays' bytes this batch indexes are copied into the
          * ring now, as the CPU gather reads them now. Read live by the GPU
-         * later, a title rewriting the arrays each frame (Morrowind's
+         * later, a title rewriting the arrays each frame (one title's
          * stencil shadow geometry) was sometimes caught half-written: the
          * shadows flickered into long streaks. Over 4 MB of span, or with
          * RECOMP_VK_GF_SNAPSHOT=0, the GPU reads guest RAM as before. */
@@ -4295,7 +4295,7 @@ static void vk_draw_body(const Nv2aSurface *ns, const Nv2aBatch *b)
     /* SET_CULL_FACE_ENABLE / SET_CULL_FACE (GL_FRONT 0x404, GL_BACK 0x405,
      * GL_FRONT_AND_BACK 0x408) / SET_FRONT_FACE (GL_CW 0x900, GL_CCW 0x901).
      * Unculled, a first-person camera inside the player's own head saw the
-     * inside of it: Morrowind's ship hold was a brown wall. */
+     * inside of it: one title's ship hold was a brown wall. */
     static int no_cull = -1, cull_flip;
     if (no_cull < 0) {
         no_cull = getenv("RECOMP_VK_NO_CULL") != NULL;

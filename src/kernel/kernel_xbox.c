@@ -264,7 +264,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
     case XC_P_CONTROL_GAMES:
     case XC_P_CONTROL_MOVIES:
         /* Unrestricted. Titles compare their XBE certificate's rating against
-         * this and refuse to run (Halo boots to the dashboard) if the console
+         * this and refuse to run (one title boots to the dashboard) if the console
          * is configured more strictly, so 0 means "no restriction". */
         if (ValueLength >= sizeof(ULONG)) {
             *(PULONG)Value = 0;

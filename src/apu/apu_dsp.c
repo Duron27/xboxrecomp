@@ -157,13 +157,13 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
 }
 
 /* The EP's alive marker. DirectSoundDoWork ends by reading one word of EP
- * program memory (XDK DSOUND keeps the pointer in a global; Conker's is
+ * program memory (XDK DSOUND keeps the pointer in a global; one title's is
  * 0x004E1C60 -> 0xFE85A018, PMEM word 6) and, unless it holds 0xCCCCCC,
  * treats the DSP as crashed and resets the whole audio unit: AC'97 channel
  * resets, both DSPs, and a 10 ms KeStallExecutionProcessor. No CPU code
  * writes the marker; the EP's firmware, loaded by its own boot DMA, puts it
  * there. The stub runs no firmware, so PMEM stays zero and DirectSound reset
- * the APU on every DoWork call -- 60 a second in Conker, half the main
+ * the APU on every DoWork call -- 60 a second in one title, half the main
  * thread's time, and its XMV intro never got audio time to play against.
  *
  * Written while EPRST (EP region + 0xFFFC, plain RAM here) shows the EP
@@ -303,7 +303,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
              * stubs, so thirty of thirty-two bins were discarded every frame
              * with no counter anywhere to say so.
              *
-             * Measured on Jet Set Radio Future, one 200 s gameplay run, with
+             * Measured on one title, one 200 s gameplay run, with
              * a positive control moving beside it:
              *
              *     [APU-BIN] 2D heard=557466 lost=0

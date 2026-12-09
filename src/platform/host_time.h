@@ -46,7 +46,7 @@ void xbox_HostTimerThreadInit(void);
  * and another thread sleeping here takes the wake meant for the timer thread
  * and clears it. The PFB ack thread (20 us loop) and the software-method
  * wait did, and every trap, DPC and timer wake-up came a vblank late
- * (Conker: 2.5 ms a software method, 70% of the GPU thread's time). Other
+ * (one title: 2.5 ms a software method, 70% of the GPU thread's time). Other
  * threads use xbox_HostSleepNs. */
 void xbox_HostTimerSleepNs(uint64_t ns);
 void xbox_HostTimerWake(void);
