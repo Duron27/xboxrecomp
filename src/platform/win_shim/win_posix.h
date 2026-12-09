@@ -90,14 +90,17 @@ static __inline int pthread_create(pthread_t *t, const pthread_attr_t *a,
 {
     xbr_thread_start *s = (xbr_thread_start *)malloc(sizeof *s);
     uintptr_t h;
-    (void)a;
     if (!s) return 12;
     s->fn = fn; s->arg = arg;
-    h = _beginthreadex(NULL, 0, xbr_thread_tramp, s, 0, NULL);
+    h = _beginthreadex(NULL, a ? (unsigned)*a : 0, xbr_thread_tramp, s, 0, NULL);
     if (!h) { free(s); return 11; }
     *t = (HANDLE)h;
     return 0;
 }
+/* pthread_attr_t holds the stack size only (0: the default). */
+static __inline int pthread_attr_init(pthread_attr_t *a) { *a = 0; return 0; }
+static __inline int pthread_attr_destroy(pthread_attr_t *a) { (void)a; return 0; }
+static __inline int pthread_attr_setstacksize(pthread_attr_t *a, size_t size) { *a = (int)size; return 0; }
 static __inline int pthread_detach(pthread_t t) { CloseHandle(t); return 0; }
 static __inline int pthread_join(pthread_t t, void **ret)
 { (void)ret; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 0; }

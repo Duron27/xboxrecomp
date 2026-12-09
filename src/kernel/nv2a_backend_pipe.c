@@ -29,7 +29,11 @@
 #include "nv2a_backend.h"
 #include "platform/host_time.h"   /* xbox_HostThreadPlace */
 
+#if defined(_WIN32)
+#include "../platform/win_shim/win_posix.h"   /* pthreads over SRW locks */
+#else
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
