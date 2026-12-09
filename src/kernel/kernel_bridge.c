@@ -1466,6 +1466,29 @@ static void bridge_NtAllocateVirtualMemory(void)
         }
     }
 
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(XBOX_GUEST_TABLE)
+    /* A large reservation with no base -- a heap growing its next segment
+     * (MechAssault reserves 1, 2, 4, 8 and 16 MB this way and commits a
+     * fraction) -- goes to the tracked range, where it costs nothing until
+     * committed, as on the console. In the bump heap below every reserved
+     * byte is RAM: those 31 MB plus its contiguous pools ran past 64 MB and
+     * the game rebooted itself, out of memory, at every mission start. */
+    if (base_ptr && size_ptr && base_hint == 0 && alloc_type == 0x2000u
+        && size >= 0x100000u && guest_vmem_active()) {
+        uint32_t vm_base = 0, vm_size = size, vm_status;
+        if (guest_vmem_reserve_anywhere(&vm_base, &vm_size, protect, &vm_status)
+            && vm_status == 0) {
+            xbox_wr32(base_ptr, vm_base);
+            xbox_wr32(size_ptr, vm_size);
+            if (KERNEL_LOG_ON())
+                fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserved %u bytes at "
+                                "0x%08X (extended VMA)\n", vm_size, vm_base);
+            g_eax = 0;
+            return;
+        }
+    }
+#endif
+
     if (size == 0) {
         fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory FAILED: size 0 (base=0x%08X type=0x%X) "
                         "caller=0x%08X\n", base_hint, alloc_type, g_xbox_kernel_caller);

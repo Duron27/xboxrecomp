@@ -287,6 +287,38 @@ int guest_vmem_allocate(uint32_t *base, uint32_t *size, uint32_t alloc_type,
     return handled;
 }
 
+int guest_vmem_reserve_anywhere(uint32_t *base, uint32_t *size, uint32_t protect,
+                                uint32_t *status)
+{
+    uint32_t need, at, run = 0, start = 0;
+
+    if (!s_pages || !*size)
+        return 0;
+    need = (*size + 0xFFFFu) & ~0xFFFFu;
+    AcquireSRWLockExclusive(&s_lock);
+    *status = STATUS_NO_MEMORY;
+    for (at = (s_lo + 0xFFFFu) & ~0xFFFFu; at + 0x10000u <= s_top && at >= s_lo; at += 0x10000u) {
+        if (range_is_free(at, at + 0x10000u)) {
+            if (!run)
+                start = at;
+            run += 0x10000u;
+            if (run >= need) {
+                uint32_t b = start, sz = need;
+                allocate_locked(&b, &sz, MEM_RESERVE_FLAG, protect, status);
+                if (*status == 0) {
+                    *base = b;
+                    *size = sz;
+                }
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_lock);
+    return 1;
+}
+
 static int free_locked(uint32_t *base, uint32_t *size, uint32_t free_type,
                        uint32_t *status)
 {

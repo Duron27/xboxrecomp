@@ -55,3 +55,11 @@ int guest_vmem_free(uint32_t *base, uint32_t *size, uint32_t free_type,
  *             State, Protect, Type } -- the 28-byte guest
  *             MEMORY_BASIC_INFORMATION layout. */
 int guest_vmem_query(uint32_t address, uint32_t info[7]);
+
+/* A pure MEM_RESERVE with no base, placed in the tracked range: the first
+ * free run of whole 64 KiB granules. Commits inside it then come through
+ * guest_vmem_allocate, so only committed pages cost host memory, as on the
+ * console. Returns 1 and the status (0 or STATUS_NO_MEMORY) when tracking is
+ * on, 0 when it is off. */
+int guest_vmem_reserve_anywhere(uint32_t *base, uint32_t *size, uint32_t protect,
+                                uint32_t *status);
