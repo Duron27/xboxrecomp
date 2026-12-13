@@ -403,6 +403,9 @@ static void p_report_get(uint32_t va, uint64_t stamp)
 /* From the GPU thread and the ack thread: now if the back end is free and
  * nothing is queued ahead (a report must not be polled past its own
  * report_get), else when the worker next runs dry. */
+#if defined(__XSDK__)
+volatile unsigned g_pipe_poll_dbg[2];   /* polls run now / handed to the worker */
+#endif
 static void p_report_poll(void)
 {
     int now = 0;
@@ -410,11 +413,17 @@ static void p_report_poll(void)
     if (s_head == s_tail && !s_busy && pthread_mutex_trylock(&s_be) == 0)
         now = 1;
     else {
+#if defined(__XSDK__)
+        g_pipe_poll_dbg[1]++;
+#endif
         s_poll_wanted = 1;
         pthread_cond_signal(&s_have);
     }
     pthread_mutex_unlock(&s_mu);
     if (now) {
+#if defined(__XSDK__)
+        g_pipe_poll_dbg[0]++;
+#endif
         s_real->report_poll();
         pthread_mutex_unlock(&s_be);
     }

@@ -55,6 +55,10 @@ const char *nv2a_vk_vertex_source(void);
 const char *nv2a_vk_vertex_program_source(void);
 /* The fixed-function vertex shader (Nv2aVshBatch.ffp_f), same block. */
 const char *nv2a_vk_vertex_ffp_source(void);
+#if defined(__XSDK__)
+const char *nv2a_vk_vertex_ffp_fast_unlit_source(void);
+const char *nv2a_vk_vertex_ffp_fast_lit_source(void);
+#endif
 
 /* Its uniform block, binding 9 (std140). */
 typedef struct {

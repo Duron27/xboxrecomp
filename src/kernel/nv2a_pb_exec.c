@@ -960,6 +960,21 @@ static void current_render_state(Nv2aRenderState *r)
     r->zpass_enable      = s_gpu.zpass_enable;       /* SET_ZPASS_PIXEL_COUNT_ENABLE */
     r->control0          = s_reg[0x0290 / 4];        /* SET_CONTROL0 */
     {
+#if defined(__XSDK__)
+        uint32_t sm = s_gpu.rc.stage_program;
+        if (((sm & 0x1Fu) > 4u) || (((sm >> 5) & 0x1Fu) > 4u)
+            || (((sm >> 10) & 0x1Fu) > 4u) || (((sm >> 15) & 0x1Fu) > 4u)) {
+            int st, k;
+            for (st = 0; st < 4; st++) {
+                for (k = 0; k < 4; k++)                  /* SET_TEXTURE_SET_BUMP_ENV_MAT */
+                    r->bump_mat[st][k] = reg_f(0x1B38 + st * 64 + k * 4);
+                r->bump_scale[st]  = reg_f(0x1B48 + st * 64);
+                r->bump_offset[st] = reg_f(0x1B4C + st * 64);
+            }
+            for (k = 0; k < 3; k++)                      /* SET_EYE_VECTOR */
+                r->eye[k] = reg_f(0x181C + k * 4);
+        }
+#else
         int st, k;
         for (st = 0; st < 4; st++) {
             for (k = 0; k < 4; k++)                  /* SET_TEXTURE_SET_BUMP_ENV_MAT */
@@ -969,6 +984,7 @@ static void current_render_state(Nv2aRenderState *r)
         }
         for (k = 0; k < 3; k++)                      /* SET_EYE_VECTOR */
             r->eye[k] = reg_f(0x181C + k * 4);
+#endif
     }
 }
 
@@ -4547,6 +4563,35 @@ static void ffp_pack_state(void)
     if (mode > 6)
         mode = 0;
     memcpy(s_ffp_f[0], s_gpu.composite, 16 * sizeof(float));
+#if defined(__XSDK__)
+    memcpy(s_ffp_f[4], &s_reg[0x0480 / 4], 16 * sizeof(float));
+    if (mode) {
+        for (i = 1; i < 4; i++)
+            memcpy(s_ffp_f[4 + 4 * i], &s_reg[(0x0480 + 0x40 * i) / 4], 16 * sizeof(float));
+    }
+    s_ffp_f[20][0] = off[0]; s_ffp_f[20][1] = off[1]; s_ffp_f[20][2] = off[2]; s_ffp_f[20][3] = 0;
+    for (c = 0; c < 3; c++) {
+        s_ffp_f[21][c] = reg_f(0x0A10 + 4 * (uint32_t)c);
+        s_ffp_f[22][c] = reg_f(0x03A8 + 4 * (uint32_t)c);
+    }
+    s_ffp_f[21][3] = 0;
+    s_ffp_f[22][3] = reg_f(0x03B4);
+    if (s_reg[0x0314 / 4] && mask) {
+        for (i = 0; i < 8; i++) {
+            uint32_t b = 0x1000 + (uint32_t)i * 0x80, kind = (mask >> (2 * i)) & 3;
+            if (!kind)
+                continue;
+            for (c = 0; c < 3; c++) {
+                s_ffp_f[24 + 4 * i][c] = reg_f(b + 4 * (uint32_t)c);
+                s_ffp_f[25 + 4 * i][c] = reg_f(b + 0x0C + 4 * (uint32_t)c);
+                s_ffp_f[26 + 4 * i][c] = reg_f((kind == 1 ? b + 0x34 : b + 0x5C) + 4 * (uint32_t)c);
+            }
+            s_ffp_f[27 + 4 * i][0] = reg_f(b + 0x68);
+            s_ffp_f[27 + 4 * i][1] = reg_f(b + 0x6C);
+            s_ffp_f[27 + 4 * i][2] = reg_f(b + 0x70);
+            s_ffp_f[27 + 4 * i][3] = reg_f(b + 0x24);
+        }
+#else
     for (i = 0; i < 4; i++)
         memcpy(s_ffp_f[4 + 4 * i], &s_reg[(0x0480 + 0x40 * i) / 4], 16 * sizeof(float));
     s_ffp_f[20][0] = off[0]; s_ffp_f[20][1] = off[1]; s_ffp_f[20][2] = off[2]; s_ffp_f[20][3] = 0;
@@ -4569,6 +4614,7 @@ static void ffp_pack_state(void)
         s_ffp_f[27 + 4 * i][1] = reg_f(b + 0x6C);
         s_ffp_f[27 + 4 * i][2] = reg_f(b + 0x70);
         s_ffp_f[27 + 4 * i][3] = reg_f(b + 0x24);
+#endif
     }
     for (st = 0; st < 4; st++) {
         uint32_t tm = s_reg[(0x0420 + 4u * st) / 4], any = 0;
@@ -4792,6 +4838,122 @@ static int raster_batch_program_gpu(void)
             return 0;
         }
     }
+#if defined(__XSDK__)
+#if defined(__ORBIS__) || defined(__XSDK__)
+    int gf_raw = 0;
+    {   /* RECOMP_GATHER_ON_BACKEND=0: the walker gathers, as before */
+        static int want = -1, gfetch_on = -1;
+        if (want < 0) {
+            const char *e = getenv("RECOMP_GATHER_ON_BACKEND");
+            const char *gf = getenv("RECOMP_VK_GPU_FETCH");
+            const char *gr = getenv("RECOMP_PS4_GPU_RAM");
+            want = !(e && e[0] == '0');
+#if defined(__ORBIS__)
+            gfetch_on = (gf && gf[0] == '1') && (gr && gr[0] == '1');
+#else
+            (void)gf; (void)gr;
+            gfetch_on = 0;
+#endif
+            if (want)
+                s_grec = (GatherRec *)malloc(sizeof *s_grec
+                                             + ((size_t)NV_MAX_INDICES + NV_MAX_INLINE) * 4);
+        }
+        /* When GPU vertex fetch is active and the batch is not inline (and
+         * larger than small dynamic UI/menu quads), skip vertex deduplication:
+         * triangulate guest indices directly into gv_vidx and send nu=0. */
+        if (s_grec && gfetch_on && !s_gpu.inline_active && n > 36)
+            gf_raw = 1;
+    }
+#endif
+    int direct_tris = 0;
+#if defined(__ORBIS__) || defined(__XSDK__)
+    if (!gf_raw)
+#endif
+    {
+        const uint32_t *idx_in = s_gpu.idx;
+        uint32_t *slot_out = gv_slot;
+        /* Pack (stamp << 16 | where) into gv_stamp[65536] so every vertex lookup
+         * touches one 256 KB array / 1 cache line instead of two 256 KB arrays. */
+        uint32_t *dedup = gv_stamp;
+#if defined(__ORBIS__) || defined(__XSDK__)
+        uint32_t *gdata = s_grec ? s_grec->data : NULL;
+#endif
+        uint32_t bid_hi;
+        if ((++batch_id & 0xFFFFu) == 0) {
+            memset(dedup, 0, 65536 * sizeof *dedup);
+            batch_id = 1;
+        }
+        bid_hi = (batch_id & 0xFFFFu) << 16;
+        if (s_gpu.prim == NV_PRIM_TRIANGLES) {
+            direct_tris = 1;
+            slot_out = gv_vidx;
+            n -= n % 3;
+        }
+        /* Distinct vertices, as the post-transform cache in
+         * raster_batch_program: the inputs depend only on the index. */
+        for (i = 0; i < n; i++) {
+            uint32_t ix = idx_in[i];
+            if (ix < 65536) {
+                uint32_t entry = dedup[ix];
+                if ((entry & 0xFFFF0000u) == bid_hi) {
+                    slot_out[i] = entry & 0xFFFFu;
+                    continue;
+                }
+            }
+#if defined(__ORBIS__) || defined(__XSDK__)
+            if (gdata)
+                gdata[nu] = ix;                 /* gathered by the back end */
+            else
+#endif
+            if (ffp)
+                ffp_gather(ix, gv_vin[nu]);
+            else
+                for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+                    if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
+                        memcpy(gv_vin[nu][a], s_gpu.imm_attr[a], sizeof gv_vin[nu][a]);
+                    else
+                        fetch_attr(&s_gpu.attr[a], ix, gv_vin[nu][a]);
+                }
+            slot_out[i] = nu;
+            if (ix < 65536 && nu < 65536)
+                dedup[ix] = bid_hi | nu;
+            nu++;
+        }
+    }
+#if defined(__ORBIS__) || defined(__XSDK__)
+    const uint32_t *idx_src = gf_raw ? s_gpu.idx : gv_slot;
+#define TRI(x, y, z) (gv_vidx[ni++] = idx_src[x], gv_vidx[ni++] = idx_src[y], gv_vidx[ni++] = idx_src[z])
+#else
+#define TRI(x, y, z) (gv_vidx[ni++] = gv_slot[x], gv_vidx[ni++] = gv_slot[y], gv_vidx[ni++] = gv_slot[z])
+#endif
+    if (direct_tris) {
+        ni = n;
+    } else switch (s_gpu.prim) {
+    case NV_PRIM_TRIANGLES:
+        for (i = 0; i + 2 < n; i += 3)
+            TRI(i, i + 1, i + 2);
+        break;
+    case NV_PRIM_TRIANGLE_STRIP:
+        for (i = 0; i + 2 < n; i++) {
+            if ((i & 1) && strip_alt_winding())
+                TRI(i + 1, i, i + 2);
+            else
+                TRI(i, i + 1, i + 2);
+        }
+        break;
+    case NV_PRIM_TRIANGLE_FAN:
+    case NV_PRIM_POLYGON:
+        for (i = 1; i + 1 < n; i++)
+            TRI(0, i, i + 1);
+        break;
+    case NV_PRIM_QUADS:
+        for (i = 0; i + 3 < n; i += 4) {
+            TRI(i, i + 1, i + 2);
+            TRI(i, i + 2, i + 3);
+        }
+        break;
+    case NV_PRIM_QUAD_STRIP:
+#else
 #if defined(__ORBIS__) || defined(__XSDK__)
     int gf_raw = 0;
     {   /* RECOMP_GATHER_ON_BACKEND=0: the walker gathers, as before */
@@ -4885,6 +5047,7 @@ static int raster_batch_program_gpu(void)
         }
         break;
     case NV_PRIM_QUAD_STRIP:
+#endif
         for (i = 0; i + 3 < n; i += 2) {
             TRI(i, i + 1, i + 3);
             TRI(i, i + 3, i + 2);
@@ -4920,7 +5083,14 @@ static int raster_batch_program_gpu(void)
     if (s_grec) {
         GatherRec *g = s_grec;
         memcpy(g->attr, s_gpu.attr, sizeof g->attr);
+#if defined(__XSDK__)
+        if (ffp)
+            memcpy(g->imm[2], s_gpu.imm_attr[2], sizeof g->imm[2]);
+        else
+            memcpy(g->imm, s_gpu.imm_attr, sizeof g->imm);
+#else
         memcpy(g->imm, s_gpu.imm_attr, sizeof g->imm);
+#endif
         g->ffp = (uint32_t)ffp;
         g->ffp_need = s_ffp_need;
         g->color_slot = ffp ? (int32_t)(s_ffp_color - s_gpu.attr) : 3;
@@ -5366,7 +5536,11 @@ static void draw_primitive(void)
 
     /* How many batches carry coordinates at all, and what range they span.
      * A pipeline that decodes perfectly and draws nothing is indistinguishable
-     * from one that never ran, unless the vertices themselves are measured. */
+     * from one that never ran, unless the vertices themselves are measured.
+     * Xbox 360: skipped in quiet mode (only verbose reports print them). */
+#if defined(__XSDK__)
+    if (!recomp_log_quiet())
+#endif
     {
         float p[4];
         if (fetch_attr(&s_gpu.attr[0], s_gpu.idx[0], p)) {
@@ -6108,6 +6282,44 @@ void nv2a_pb_exec_idx32_burst(const uint32_t *src, uint32_t count)
     s_gpu.idx_count += count;
 }
 
+#if defined(__XSDK__)
+void nv2a_pb_exec_inline_burst(const uint32_t *src, uint32_t count)
+{
+    uint32_t n;
+    if (!s_gpu.prim || !s_exec_inited)
+        return;
+    n = NV_MAX_INLINE - s_gpu.inline_count;
+    if (count > n)
+        count = n;
+    if (count) {
+        /* inline_buf stores raw guest little-endian words directly */
+        memcpy(s_gpu.inline_buf + s_gpu.inline_count, src, (size_t)count * 4);
+        s_gpu.inline_count += count;
+    }
+}
+
+void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+void nv2a_pb_exec_reg_burst(uint32_t method, const uint32_t *src, uint32_t count)
+{
+    uint32_t i, base = (method & 0x1FFCu) >> 2;
+    if (!s_exec_inited) {
+        for (i = 0; i < count; i++)
+            nv2a_pb_exec_method(0, method + i * 4u, xbox_le32(&src[i]));
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        uint32_t v = xbox_le32(&src[i]);
+        uint32_t m = method + i * 4u;
+        s_reg[base + i] = v;
+        if (m >= 0x0680u && m < 0x06C0u) {
+            memcpy(&s_gpu.composite[(m - 0x0680u) >> 2], &v, 4);
+            s_gpu.composite_set = 1;
+        }
+    }
+}
+
+#else
+#endif
 /* Finish the GPU back end's queued work and write its surfaces back to
  * guest memory (xbox_memory_layout.c, before DMA_GET advances).
  * Off by default (RECOMP_VK_KICK_SYNC=1 turns it on): waiting for the GPU
@@ -6138,6 +6350,25 @@ void nv2a_pb_exec_report_tick(void)
 {
     if (s_exec_inited && backend_draws() && s_backend->report_poll)
         s_backend->report_poll();
+#if defined(__XSDK__)
+    {   /* report diagnostics every 2 s (RECOMP_VK_STATS) */
+        extern volatile unsigned g_rep_dbg[9] __attribute__((weak));
+        extern volatile unsigned g_pipe_poll_dbg[2] __attribute__((weak));
+        static int on = -1;
+        static time_t last;
+        time_t now;
+        if (on < 0)
+            on = getenv("RECOMP_VK_STATS") != NULL;
+        if (on && g_rep_dbg && g_pipe_poll_dbg && (now = time(NULL)) - last >= 2) {
+            last = now;
+            fprintf(stderr, "[report] gets %u writes %u vkpolls %u pending %u cur %u rec %u "
+                    "oldest q %u+%u q_next %u | pipe polls now %u deferred %u | ticks ok\n",
+                    g_rep_dbg[0], g_rep_dbg[1], g_rep_dbg[2], g_rep_dbg[3], g_rep_dbg[4],
+                    g_rep_dbg[5], g_rep_dbg[6], g_rep_dbg[7], g_rep_dbg[8],
+                    g_pipe_poll_dbg[0], g_pipe_poll_dbg[1]);
+        }
+    }
+#endif
 }
 
 /* The 2D path D3D's CopyRects and friends use (xemu pgraph.c): an NV062
@@ -6316,6 +6547,40 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     static int verbose = -1;
     if (verbose < 0)
         verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+#if defined(__XSDK__)
+    if (!verbose && s_ftrace != 2 && subch == 0) {
+        /* Fast path for high-frequency pure-register and vertex-array methods
+         * (matrices, lights, texgen, vertex array offsets/formats) without
+         * traversing the full switch and default range cascade. */
+        if ((method >= 0x0480u && method < 0x0580u)
+            || (method >= 0x1000u && method < 0x1400u)
+            || (method >= 0x06C0u && method < 0x0940u)
+            || (method >= 0x03C0u && method < 0x0480u))
+            return;
+        if (method >= 0x0680u && method < 0x06C0u) {
+            memcpy(&s_gpu.composite[(method - 0x0680u) >> 2], &param, 4);
+            s_gpu.composite_set = 1;
+            return;
+        }
+        if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
+            && method < NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4) {
+            s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2].offset =
+                dma_resolve(param);
+            return;
+        }
+        if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
+            && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
+            VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2];
+            a->type   =  param        & 0x0F;
+            a->size   = (param >> 4)  & 0x0F;
+            if (a->size == 7)
+                a->size = 3;
+            a->stride = (param >> 8)  & 0xFF;
+            return;
+        }
+    }
+#else
+#endif
     if (verbose) {
         static int shown[8];
         int slot = -1;
@@ -6879,7 +7144,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             if (a->size == 7)                   /* SIZE_3W */
                 a->size = 3;
             a->stride = (param >> 8)  & 0xFF;
+#if defined(__XSDK__)
+        } else if (!imm_vertex_method(method, param) && !recomp_log_quiet()) {
+#else
         } else if (!imm_vertex_method(method, param)) {
+#endif
             note_unhandled(method, param);
         }
         break;
