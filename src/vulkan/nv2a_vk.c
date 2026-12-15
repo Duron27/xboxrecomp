@@ -2262,8 +2262,14 @@ static int get_surf(const Nv2aSurface *ns)
             surf_refresh(s);
             return i;
         }
-        /* Same memory, a new shape (or taller): write back and remake. */
-        if ((s->dirty || s->stale) && (!sync_mem() || !begin_cmd()))
+        /* Same memory, a new shape (or taller): write back and remake.
+         * Always finish recorded work first, as for depth below: it may
+         * name this image even when nothing is left to write back (the
+         * upload that filled it). Freeing it under that let the copy
+         * engine write into unmapped memory: Xid 31, device lost (one
+         * title flips a target between 512x512 and 160x120 at a level
+         * load and took the desktop's GPU context down with it). */
+        if (!sync_mem() || !begin_cmd())
             return -1;
         end_pass();
         destroy_fbs_of(i, -1);
