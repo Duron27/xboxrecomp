@@ -419,6 +419,7 @@ typedef union RecompXmm {
 #define XBOX_REGION_TLSBLK_OFF  0x00070000u  /* image TLS block */
 #define XBOX_REGION_STACK_OFF   0x00080000u  /* main stack */
 #define XBOX_REGION_TIB_OFF     0x00062000u  /* main TIB, native execution only */
+#define XBOX_MAIN_THREAD_ID     4u           /* main thread's ETHREAD.UniqueThread */
 extern uint32_t g_xbox_region_base;
 extern uint32_t g_xbox_stack_base;
 extern uint32_t g_xbox_stack_size;

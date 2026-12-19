@@ -669,6 +669,19 @@ static void bridge_write_handle(uint32_t handle_va, HANDLE h);
 #define THOBJ_SIZE        0x200u
 #define THOBJ_SIGNAL      0x004u
 #define THOBJ_EXIT_STATUS 0x120u
+/* ETHREAD.UniqueThread: XAPI's GetCurrentThreadId is [fs:0x28] + 0x12C, and
+ * CreateThread's lpThreadId comes from PsCreateSystemThreadEx's ThreadId.
+ * Left at zero, every thread had id 0 and the creator's id was 0 too, so a
+ * title's "is this thread running? wait for it" test (id != 0) said no and
+ * it freed a worker's object under it (one title's cache copier). */
+#define THOBJ_UNIQUE_THREAD 0x12Cu
+
+/* Ids for spawned threads; the main thread has XBOX_MAIN_THREAD_ID (4). */
+static volatile LONG s_next_thread_id = 1;
+static uint32_t next_thread_id(void)
+{
+    return (uint32_t)InterlockedIncrement(&s_next_thread_id) * 4u;
+}
 #define THOBJ_MAX         256
 #define THOBJ_PER_PAGE    (0x1000u / THOBJ_SIZE)
 
@@ -812,6 +825,7 @@ static uint32_t thobj_alloc(void)
     }
     memset(XBOX_TO_NATIVE(va), 0, THOBJ_SIZE);
     xbox_wr8(va + 0, 6);                      /* Type: ThreadObject */
+    xbox_wr32(va + THOBJ_UNIQUE_THREAD, next_thread_id());
     xbox_wr8(va + 2, (uint8_t)(THOBJ_SIZE / 4));
     xbox_wr32(va + 8, va + 8);               /* WaitListHead, empty */
     xbox_wr32(va + 12, va + 8);
@@ -1035,10 +1049,16 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
 static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
                                         uint32_t ctx2, uint32_t stack_top,
                                         uint32_t handle_va, uint32_t tls_size,
-                                        int suspended)
+                                        int suspended, uint32_t thread_id_va)
 {
     uint32_t obj = thobj_alloc();
     HANDLE th, shadow = NULL;
+
+    /* Before the thread can run: it may read its own id from its creator's
+     * copy (XAPI stores lpThreadId in the thread's data). */
+    if (thread_id_va)
+        xbox_wr32(thread_id_va, obj ? xbox_rd32(obj + THOBJ_UNIQUE_THREAD)
+                                    : next_thread_id());
 
     thobj_ref(obj);
     th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size, suspended);
@@ -1076,6 +1096,7 @@ static void bridge_PsCreateSystemThreadEx(void)
 {
     uint32_t xbox_handle_ptr = STACK_ARG(0);
     uint32_t tls_size        = STACK_ARG(3);
+    uint32_t thread_id_va    = STACK_ARG(4);
     uint32_t start_context1  = STACK_ARG(5);
     uint32_t start_context2  = STACK_ARG(6);
     int create_suspended     = (STACK_ARG(7) & 0xFF) != 0;   /* BOOLEAN */
@@ -1126,6 +1147,8 @@ static void bridge_PsCreateSystemThreadEx(void)
                             fs4 ? fs4 - tls_size : 0, fs4);
                     fflush(stderr);
                 }
+                if (thread_id_va)
+                    xbox_wr32(thread_id_va, XBOX_MAIN_THREAD_ID);
                 xbox_DpcMarkGuestThread();
                 xbox_GuestThreadPin("guest-main");
                 g_esp -= 4; xbox_wr32(g_esp, start_context2);
@@ -1172,6 +1195,8 @@ static void bridge_PsCreateSystemThreadEx(void)
                     fprintf(stderr, "  [KERNEL] RECOMP_WORKERS=inline: running "
                             "worker 0x%08X on this thread\n", start_routine);
                     fflush(stderr);
+                    if (thread_id_va)
+                        xbox_wr32(thread_id_va, next_thread_id());
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                     return;
                 }
@@ -1187,7 +1212,8 @@ static void bridge_PsCreateSystemThreadEx(void)
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, xbox_handle_ptr,
-                                              tls_size, create_suspended);
+                                              tls_size, create_suspended,
+                                              thread_id_va);
                     RECOMP_VLOG("  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
@@ -10720,7 +10746,8 @@ static void bridge_PsCreateSystemThread(void)
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
-                                              stack_top, xbox_handle_ptr, 0, 0);
+                                              stack_top, xbox_handle_ptr, 0, 0,
+                                              STACK_ARG(3) /* ThreadId */);
                 }
             }
         } else {

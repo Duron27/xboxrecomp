@@ -3590,6 +3590,9 @@ table_mapped:
         MEM32_INIT(XBOX_FS_BASE + 0x28, FAKE_TLS_VA);
         /* TLS[0x28] = pointer to RW data area */
         MEM32_INIT(FAKE_TLS_VA + 0x28, FAKE_RWDATA_VA);
+        /* ETHREAD.UniqueThread, what GetCurrentThreadId returns for the
+         * main thread (workers get theirs in kernel_bridge.c). */
+        MEM32_INIT(FAKE_TLS_VA + 0x12C, XBOX_MAIN_THREAD_ID);
 
         /*
          * XBE TLS directory.
