@@ -5127,6 +5127,17 @@ uint32_t xbox_PhysRamAlias(void)
 
 uint32_t xbox_PhysRamName(uint32_t va)
 {
+    /* Thread stacks too (they sit just below the heap): a title can hand a
+     * device a buffer on its stack. Named by identity, a stack page read as
+     * a window page: one title keeps its pad report buffer on a thread stack at
+     * 0x00F7Fxxx, so the OHCI wrote every report into the window at
+     * 0x80F7Fxxx -- the middle of the intro video's bitstream, which the Bink
+     * decoder then overran its own stack on -- and the pad got nothing. */
+    if (va >= XBOX_STACK_BASE && va < XBOX_HEAP_BASE && va < XBOX_CONTIG_SIZE) {
+        uint32_t alias = xbox_PhysRamAlias();
+        if (alias)
+            return va + alias;
+    }
     if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
         uint32_t alias = xbox_PhysRamAlias();
         if (alias)
