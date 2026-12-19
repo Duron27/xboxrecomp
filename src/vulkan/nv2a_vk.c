@@ -3083,6 +3083,19 @@ static void tex_ht_rebuild(void)
         tex_ht_insert(i);
 }
 
+/* A texture the decoder can't read is drawn as solid white (tinted by the
+ * draw's colour, a flat block): say which format, once each. */
+static void tex_undecodable(const Nv2aTexture *t)
+{
+    static uint32_t told[8];
+    uint32_t c = t->color & 0xFF;
+    if (told[c >> 5] >> (c & 31) & 1)
+        return;
+    told[c >> 5] |= 1u << (c & 31);
+    fprintf(stderr, "[nv2a-vk] texture %08X %ux%u fmt 0x%02X can't be decoded: drawn white\n",
+            t->offset, t->width, t->height, c);
+}
+
 static VkImageView get_tex(const Nv2aTexture *t)
 {
     uint32_t bytes, i;
@@ -3289,6 +3302,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
                 }
                 if (!nv2a_backend_decode_texture(&f, V.decode)) {
                     size_t k;
+                    tex_undecodable(&f);
                     for (k = 0; k < fn; k++)
                         d[k] = 0xFFFFFFFFu;
                     continue;
@@ -3302,6 +3316,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
             } else {
                 if (!nv2a_backend_decode_texture(&f, d)) {
                     size_t k;
+                    tex_undecodable(&f);
                     for (k = 0; k < fn; k++)
                         d[k] = 0xFFFFFFFFu;
                     continue;

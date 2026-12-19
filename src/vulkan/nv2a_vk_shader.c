@@ -1149,6 +1149,14 @@ static void stage_fetch(Buf *b, int st, uint32_t mode)
     default:
         /* ponytail: CLIPPLANE kills nothing yet, and the bump-env and
          * dot-product modes read zero, as the CPU path's do. */
+        {
+            static uint32_t told[4];       /* modes said, per stage (bit n: mode n) */
+            if (mode < 32 && !(told[st & 3] >> mode & 1)) {
+                told[st & 3] |= 1u << mode;
+                fprintf(stderr, "[nv2a-vk] texture stage %d mode 0x%02X not handled: it reads zero\n",
+                        st, (unsigned)mode);
+            }
+        }
         emit(b, "    vec4 T%d = vec4(0.0);\n", st);
         break;
     }
