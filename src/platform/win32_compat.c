@@ -1935,7 +1935,23 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD newProtect, PDWORD oldPro
      * the PS4, whose pages are 16 KB -- must keep that code executable. */
     if (g_w32_map_exec && (prot & PROT_READ))
         prot |= PROT_EXEC;
-    return mprotect(address, size, prot) == 0;
+    /* Win32 changes every page the range touches; mprotect wants a page-
+     * aligned start and refuses anything else (EINVAL). A title that marks a
+     * pool read-only and then makes a part of it writable again from an
+     * address inside a page (0x8006E3C0) left that page read-only, and its
+     * next write there faulted. */
+    {
+        static uintptr_t s_page;
+        uintptr_t a, e;
+        if (!s_page) {
+            long ps = sysconf(_SC_PAGESIZE);
+            s_page = ps > 0 ? (uintptr_t)ps : 4096;
+        }
+        if (!size) size = 1;
+        a = (uintptr_t)address & ~(s_page - 1);
+        e = ((uintptr_t)address + size + s_page - 1) & ~(s_page - 1);
+        return mprotect((void *)a, e - a, prot) == 0;
+    }
 }
 
 /* ===================================================================== */
