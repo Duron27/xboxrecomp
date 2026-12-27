@@ -25,6 +25,9 @@ void xbox_InputSdlInit(void);
 /* Every event of the main loop: keys, mouse buttons, and the window events
  * that release them. Others are ignored. */
 void xbox_InputSdlEvent(const SDL_Event *ev);
+/* xinput_device.c: opens and closes pads as they come and go. Only from the
+ * thread that pumps SDL events; NULL scans whatever the event. */
+void xbox_InputDeviceEvent(const SDL_Event *ev);
 
 #ifdef __cplusplus
 }

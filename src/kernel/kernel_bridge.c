@@ -1650,6 +1650,29 @@ static void bridge_NtAllocateVirtualMemory(void)
             size = want;
         }
     }
+#if defined(__linux__) && !defined(__ORBIS__) && !defined(XBOX_GUEST_TABLE)
+    /* Committed memory the heap has no room for, but the console would: pages
+     * above RAM, as long as the total stays within RAM (xbox_RamLeft). One
+     * title unpacks into a 39 MB buffer 600 KB bigger than the heap's end. */
+    if (!xbox_va && base_ptr && size_ptr && base_hint == 0 && (alloc_type & 0x1000)
+        && guest_vmem_active() && size <= xbox_RamLeft()) {
+        uint32_t vm_base = 0, vm_size = size, vm_status = 0;
+        if (guest_vmem_reserve_anywhere(&vm_base, &vm_size, protect, &vm_status)
+            && vm_status == 0) {
+            uint32_t at = vm_base, len = size;
+            if (guest_vmem_allocate(&at, &len, 0x1000u, protect, &vm_status) && vm_status == 0) {
+                fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: %u bytes at 0x%08X, above "
+                                "the full heap\n", len, at);
+                xbox_wr32(base_ptr, at);
+                xbox_wr32(size_ptr, len);
+                g_eax = 0;
+                return;
+            }
+            len = 0;
+            guest_vmem_free(&vm_base, &len, 0x8000u, &vm_status);
+        }
+    }
+#endif
     if (!xbox_va) {
         static unsigned nomem;
         if (nomem++ < 32)
@@ -5851,6 +5874,93 @@ static int bridge_async_io_enabled(void)
     return on;
 }
 
+/* An asynchronous read that names an event finishes a moment after the call
+ * returns, as on the console: until then its status block says pending and the
+ * event is clear. Finished inside the call, a streaming thread that starts its
+ * next read and only then resets the event it just woke on wiped out the new
+ * read's signal, and waited for it for ever (one title, black from its second
+ * file on). Reads with a completion routine, or waited for on the file handle,
+ * are not deferred. RECOMP_ASYNC_IO_MS sets the delay; 0 finishes at once. */
+#define LATE_IO_MAX 256
+static struct { uint32_t event, iostatus, status, info, due; } g_late_io[LATE_IO_MAX];
+static unsigned g_late_head, g_late_tail;      /* taken at head, added at tail */
+static SRWLOCK  g_late_lock = SRWLOCK_INIT;
+static HANDLE   g_late_wake;
+
+static DWORD WINAPI late_io_thread(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        int have;
+        AcquireSRWLockExclusive(&g_late_lock);
+        have = g_late_head != g_late_tail;
+        if (have) {
+            unsigned i = g_late_head % LATE_IO_MAX;
+            int32_t left = (int32_t)(g_late_io[i].due - (uint32_t)GetTickCount());
+            if (left > 0) {
+                ReleaseSRWLockExclusive(&g_late_lock);
+                Sleep((DWORD)left);
+                continue;
+            }
+            {
+                HANDLE ev = bridge_resolve_handle(g_late_io[i].event);
+                if (g_late_io[i].iostatus) {
+                    /* The result first: a poller looks at the status. */
+                    xbox_wr32(g_late_io[i].iostatus + 4, g_late_io[i].info);
+                    xbox_wr32(g_late_io[i].iostatus, g_late_io[i].status);
+                }
+                if (ev)
+                    SetEvent(ev);
+            }
+            g_late_head++;
+        }
+        ReleaseSRWLockExclusive(&g_late_lock);
+        if (!have)
+            WaitForSingleObject(g_late_wake, INFINITE);
+    }
+    return 0;
+}
+
+/* 1 when the completion was queued; 0: the caller completes it itself. */
+static int late_io_queue(uint32_t event, uint32_t iostatus, uint32_t status, uint32_t info)
+{
+    static int delay = -1;
+    int queued = 0;
+
+    AcquireSRWLockExclusive(&g_late_lock);
+    if (delay < 0) {
+        const char *e = getenv("RECOMP_ASYNC_IO_MS");
+        delay = e && *e ? atoi(e) : 1;
+        if (delay > 0) {
+            HANDLE t;
+            g_late_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+            t = g_late_wake ? CreateThread(NULL, 0, late_io_thread, NULL, 0, NULL) : NULL;
+            if (t)
+                CloseHandle(t);
+            else
+                delay = 0;
+        }
+    }
+    if (delay > 0 && g_late_tail - g_late_head < LATE_IO_MAX) {
+        unsigned i = g_late_tail++ % LATE_IO_MAX;
+        HANDLE ev = bridge_resolve_handle(event);
+        if (ev)
+            ResetEvent(ev);                    /* as the kernel does at the start */
+        g_late_io[i].event = event;
+        g_late_io[i].iostatus = iostatus;
+        g_late_io[i].status = status;
+        g_late_io[i].info = info;
+        /* One more: the tick counter may be about to turn. */
+        g_late_io[i].due = (uint32_t)GetTickCount() + (uint32_t)delay + 1u;
+        bridge_write_iostatus(iostatus, (NTSTATUS)STATUS_PENDING, 0);
+        queued = 1;
+    }
+    ReleaseSRWLockExclusive(&g_late_lock);
+    if (queued)
+        SetEvent(g_late_wake);
+    return queued;
+}
+
 /* ── NtReadFile (ordinal 219, 8 args = 32 bytes) ──────── */
 static void bridge_NtReadFile(void)
 {
@@ -5913,6 +6023,13 @@ static void bridge_NtReadFile(void)
                     got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
                     got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
         fflush(stderr);
+    }
+    if (g_eax == 0 && STACK_ARG(1) && !STACK_ARG(2)
+        && bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0))
+        && late_io_queue(STACK_ARG(1), iostatus, (uint32_t)ios.Status,
+                         (uint32_t)ios.Information)) {
+        g_eax = STATUS_PENDING;
+        return;
     }
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),

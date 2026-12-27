@@ -559,6 +559,8 @@ int xbox_TiledRangeMapped(uint32_t va, uint32_t bytes);
  * Thread-safe: yes; a lock guards the block table.
  */
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
+uint32_t xbox_ContigInUse(void);   /* bytes of the contiguous window handed out */
+uint32_t xbox_RamLeft(void);   /* what the console would still have */
 
 /**
  * Free a block from the Xbox heap. Currently a no-op (bump allocator).

@@ -127,24 +127,23 @@ VOID __stdcall xbox_MmFreeSystemMemory(PVOID BaseAddress, ULONG NumberOfBytes)
 
 NTSTATUS __stdcall xbox_MmQueryStatistics(PXBOX_MM_STATISTICS MemoryStatistics)
 {
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
+    /* What the title has used of the console's RAM, not of the host's: the
+     * host's free memory is always more than 64 MB, and the fallback for that
+     * said "32 MB free" for ever. One title sizes its pool as the free memory
+     * less 32 MB, got 0, and stopped at its out-of-memory screen. */
+    uint32_t left, contig = xbox_ContigInUse();
+    /* The console's own kernel: its image, pool and page tables. */
+    const uint32_t kernel = 3u * 1024 * 1024;
 
     if (!MemoryStatistics)
         return STATUS_INVALID_PARAMETER;
 
-    if (!GlobalMemoryStatusEx(&ms))
-        return STATUS_UNSUCCESSFUL;
-
     memset(MemoryStatistics, 0, sizeof(XBOX_MM_STATISTICS));
     MemoryStatistics->Length = sizeof(XBOX_MM_STATISTICS);
-
-    /* Xbox has 64MB RAM. Report plausible values. */
-    ULONG page_size = 4096;
-    MemoryStatistics->TotalPhysicalPages = 64 * 1024 * 1024 / page_size; /* 16384 pages */
-    MemoryStatistics->AvailablePages = (ULONG)(ms.ullAvailPhys / page_size);
-    if (MemoryStatistics->AvailablePages > MemoryStatistics->TotalPhysicalPages)
-        MemoryStatistics->AvailablePages = MemoryStatistics->TotalPhysicalPages / 2;
+    MemoryStatistics->TotalPhysicalPages = g_xbox_total_ram / 4096;
+    left = xbox_RamLeft();
+    left = left > contig + kernel ? left - contig - kernel : 0;
+    MemoryStatistics->AvailablePages = left / 4096;
 
     return STATUS_SUCCESS;
 }

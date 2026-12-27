@@ -574,7 +574,11 @@ void xf_forget(int fd)
 
 struct XfDir {
     DIR          *host;     /* not in an image */
-    XDirBlob     *blob;     /* in one: its parsed entries (kept for the run) */
+    /* In one: its parsed entries, kept for the run. Not the XDirBlob: those
+     * sit in an array that moves as it grows, and a listing still open when
+     * the 65th directory was parsed read the old copy, freed. */
+    const XEnt   *e;
+    int           n;
     int           next;
     struct dirent de;
 };
@@ -593,8 +597,14 @@ XfDir *xf_opendir(const char *path)
             e = lookup(im, rest, &x);
             if (!e && !(x.attr & XATTR_DIR))
                 e = ENOTDIR;
-            if (!e && !(d->blob = dir_blob(im, x.sector, x.size)))
-                e = EIO;
+            if (!e) {
+                const XDirBlob *b = dir_blob(im, x.sector, x.size);
+                if (b) {
+                    d->e = b->e;
+                    d->n = b->n;
+                } else
+                    e = EIO;
+            }
         }
         pthread_mutex_unlock(&s_lock);
     }
@@ -614,9 +624,9 @@ struct dirent *xf_readdir(XfDir *d)
     if (!d) return NULL;
     if (d->host)
         return readdir(d->host);
-    if (!d->blob || d->next >= d->blob->n)
+    if (d->next >= d->n)
         return NULL;
-    x = &d->blob->e[d->next++];
+    x = &d->e[d->next++];
     memset(&d->de, 0, sizeof d->de);
 #ifdef __ORBIS__
     /* OpenOrbis's musl bits/dirent.h names the field d_fileno while dirent.h

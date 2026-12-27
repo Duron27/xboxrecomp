@@ -45,6 +45,19 @@ static uint32_t page_index(uint32_t va) { return (va - s_lo) / VMEM_PAGE; }
 
 int guest_vmem_active(void) { return s_pages != NULL; }
 
+uint32_t guest_vmem_committed(void)
+{
+    uint32_t i, n = 0;
+
+    if (!s_pages)
+        return 0;
+    AcquireSRWLockShared(&s_lock);
+    for (i = 0; i < page_index(s_top); i++)
+        n += s_pages[i].state == MEM_COMMIT_FLAG;
+    ReleaseSRWLockShared(&s_lock);
+    return n * VMEM_PAGE;
+}
+
 void *guest_vmem_host_ptr(uint32_t va)
 {
     if (!s_pages || va < s_lo || va >= s_top

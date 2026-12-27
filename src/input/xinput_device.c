@@ -177,6 +177,7 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 /* ======================================================================== */
 
 #include <SDL.h>
+#include "keyboard_sdl.h"
 
 static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
@@ -211,7 +212,7 @@ static int controller_is_open_locked(SDL_JoystickID instance_id)
     return 0;
 }
 
-static void refresh_controllers_locked(void)
+static void scan_controllers_locked(void)
 {
     int count;
 
@@ -247,6 +248,29 @@ static void refresh_controllers_locked(void)
                     SDL_GameControllerName(controller) ? SDL_GameControllerName(controller) : "(unnamed)");
         }
     }
+}
+
+/* The scan belongs to the thread that pumps SDL events. sdl2-compat keeps the
+ * device list SDL_NumJoysticks returns in one unlocked static, which its event
+ * pump also frees and rebuilds when a pad connects or goes: a scan on the USB
+ * thread at that moment freed the list twice and the heap was corrupt (any
+ * title, with a pad connected during play). SDL_LockJoysticks does not cover
+ * the pump. So with a main pump, xbox_InputDeviceEvent scans, and the other
+ * threads only use the pads it opened. */
+static void refresh_controllers_locked(void)
+{
+    if (!SDL_AtomicGet(&g_main_pump))
+        scan_controllers_locked();
+}
+
+void xbox_InputDeviceEvent(const SDL_Event *ev)
+{
+    if (ev && ev->type != SDL_JOYDEVICEADDED && ev->type != SDL_JOYDEVICEREMOVED
+        && ev->type != SDL_CONTROLLERDEVICEADDED && ev->type != SDL_CONTROLLERDEVICEREMOVED)
+        return;
+    SDL_LockJoysticks();
+    scan_controllers_locked();
+    SDL_UnlockJoysticks();
 }
 
 static SDL_GameController *controller_for_port_locked(DWORD port)

@@ -5206,6 +5206,25 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
     return r;
 }
 
+uint32_t xbox_ContigInUse(void) { return g_contig_pages_in_use * CONTIG_PAGE; }
+
+/* RAM the console would still have: all of it less the image, the live heap
+ * blocks and what is committed above RAM. More than the heap has room for:
+ * the toolkit region (its 8 MB of stacks) sits between the image and the heap,
+ * and free blocks may be in pieces, which virtual pages do not care about. */
+uint32_t xbox_RamLeft(void)
+{
+    uint64_t used = g_xbox_image_hi;
+
+    AcquireSRWLockShared(&g_heap_lock);
+    for (int i = 0; i < g_heap_block_count; i++)
+        if (!g_heap_blocks[i].free)
+            used += g_heap_blocks[i].size;
+    ReleaseSRWLockShared(&g_heap_lock);
+    used += guest_vmem_committed();
+    return used < g_xbox_total_ram ? (uint32_t)(g_xbox_total_ram - used) : 0;
+}
+
 static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
 {
     uint32_t result;

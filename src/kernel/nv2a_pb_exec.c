@@ -6454,6 +6454,19 @@ void nv2a_pb_exec_sem_write(uint32_t va, uint32_t value)
     xbox_wr32(va, value);
 }
 
+/* PGRAPH's own copies of the clear values. XDK D3D's InsertCallback passes a
+ * callback's context as the colour clear value and its address as the depth
+ * one, then sends a software method, whose handler reads both back from these
+ * registers and calls the address: with nothing latched it called 0 (three
+ * titles, in their first seconds). */
+static void latch_clear_value(uint32_t reg, uint32_t value)
+{
+    volatile uint32_t *r = xbox_Nv2aRegPtr(reg);
+
+    if (r)
+        xbox_st_le32((void *)r, value);
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
@@ -6721,6 +6734,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
     case NV097_SET_COLOR_CLEAR_VALUE:
         s_gpu.clear_color = param;
+        latch_clear_value(0x40186Cu, param);
         break;
     case NV097_SET_BLEND_ENABLE:
         s_gpu.blend_enable = param;
@@ -7064,7 +7078,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case 0x0354: s_gpu.depth_func = param; break; /* DEPTH_FUNC */
     case 0x035C: s_gpu.depth_mask = param; break; /* DEPTH_MASK */
     case 0x0214: s_gpu.zeta_offset = param; break;/* SURFACE_ZETA_OFFSET */
-    case 0x1D8C: s_gpu.zstencil_clear = param; break; /* ZSTENCIL_CLEAR_VALUE */
+    case 0x1D8C:                            /* ZSTENCIL_CLEAR_VALUE */
+        s_gpu.zstencil_clear = param;
+        latch_clear_value(0x401A88u, param);
+        break;
 
     default:
         if (method >= 0x0260 && method < 0x0280) {         /* ALPHA_ICW(i) */

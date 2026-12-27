@@ -721,6 +721,7 @@ static int host_shm_main(const char *path, int (*guest_main)(void))
     s_frame_event = s_guest_done_event + 1;
     s_guest_main = guest_main;
     xbox_InputSetMainPump(1);
+    xbox_InputDeviceEvent(NULL);    /* the pads already there */
     xbox_InputSdlInit();
     memset(keys, 0, sizeof keys);
     shm->game_pid = (uint32_t)getpid();
@@ -746,6 +747,7 @@ static int host_shm_main(const char *path, int (*guest_main)(void))
         /* Woken by each frame; the timeout keeps keys and quit responsive. */
         if (SDL_WaitEventTimeout(&ev, 8)) {
             do {
+                xbox_InputDeviceEvent(&ev);
                 if (ev.type == s_guest_done_event)
                     guest_done = 1;
                 else if (ev.type == s_frame_event)
@@ -956,6 +958,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     /* This thread pumps SDL events from here on, which also updates the
      * game controllers; the input layer then only reads them. */
     xbox_InputSetMainPump(1);
+    xbox_InputDeviceEvent(NULL);    /* the pads already there */
     xbox_InputSdlInit();
     s_running = 1;
     if (!start_guest()) {
@@ -982,6 +985,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 /* Keys for the pad stand-in, and the window events that
                  * release them; it only reads the event. */
                 xbox_InputSdlEvent(&ev);
+                xbox_InputDeviceEvent(&ev);
                 if (ev.type == SDL_QUIT)
                     quit = 1;
                 else if (ev.type == s_guest_done_event)

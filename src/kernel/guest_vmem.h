@@ -63,3 +63,6 @@ int guest_vmem_query(uint32_t address, uint32_t info[7]);
  * on, 0 when it is off. */
 int guest_vmem_reserve_anywhere(uint32_t *base, uint32_t *size, uint32_t protect,
                                 uint32_t *status);
+
+/* Bytes committed in the tracked range. */
+uint32_t guest_vmem_committed(void);
