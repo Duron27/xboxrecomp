@@ -28,6 +28,7 @@
  * thread and read only by the game's poll, one byte at a time, and a press
  * seen a poll late is indistinguishable from one made a poll later. */
 static volatile unsigned char s_key_down[256];
+static volatile long s_key_presses[256];       /* xbox_FramebufferKeyPresses */
 
 #if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
 /* Desktop: a tap reads as held for at least KEY_TAP_MS. The pad is polled,
@@ -64,8 +65,20 @@ void xbox_InputKeySet(int vk, int down)
         if (down && !s_key_down[vk])
             s_key_hold_until[vk] = key_now_ms() + key_tap_ms();
 #endif
+        if (down && !s_key_down[vk])
+            s_key_presses[vk]++;
         s_key_down[vk] = down ? 1 : 0;
     }
+}
+
+int xbox_FramebufferKeyPresses(int vk)
+{
+    long n;
+    if ((unsigned)vk > 255)
+        return 0;
+    n = s_key_presses[vk];
+    s_key_presses[vk] -= n;
+    return (int)n;
 }
 
 void xbox_InputKeysClear(void)

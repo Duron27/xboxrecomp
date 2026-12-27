@@ -6,6 +6,8 @@
  *   - a composite matrix and viewport offset put a triangle where the
  *     transform says, scaled by the surface's anti-aliasing factor;
  *   - fixed-function lighting replaces the vertex colour with the light sum;
+ *   - the fixed function places a vertex on the same bits as a program that
+ *     ends as D3D's do (DP4s, RCC, MAD), for passes drawn with depth EQUAL;
  *   - the render state carries the stencil registers, with the hardware's
  *     reset values until the title writes them;
  *   - the semaphore release lands where the title said, method 0x0310 on
@@ -23,6 +25,7 @@
 #include <string.h>
 #include "nv2a_backend.h"
 #include "nv2a_backend_fixture.h"
+#include "nv2a_vsh_interp.h"
 
 #define MEM_BYTES 0x10000u
 static uint8_t s_mem[MEM_BYTES];
@@ -47,6 +50,9 @@ int nv2a_pb_scan_in_call(void) { return 0; }
 uint32_t xbox_VblankCount(void) { return 0; }
 uint64_t xbox_HostNowNs(void) { return 0; }
 uint32_t xbox_Nv2aFrameCountersOwned(void) { return 0; }
+/* The software-method trap (RECOMP_PGRAPH_TRAP): never raised here. */
+int xbox_Nv2aPgraphRaise(uint32_t addr, uint32_t data) { (void)addr; (void)data; return 0; }
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 
 static volatile uint32_t s_pgraph_400b10;
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
@@ -64,6 +70,15 @@ static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static void mf(uint32_t method, float f) { m(method, f2u(f)); }
 static void put32(uint32_t at, uint32_t v) { memcpy(s_mem + at, &v, 4); }
 static void putf(uint32_t at, float f) { memcpy(s_mem + at, &f, 4); }
+
+/* A vertex program instruction's source `which` (A, B, C): mux 1 temp, 2 input,
+ * 3 constant; register; swizzle. */
+static void vsh_src(uint32_t w[4], int which, uint32_t mux, uint32_t reg, uint32_t swz)
+{
+    if (which == 0) { w[1] |= swz; w[2] |= (mux << 26) | (reg << 28); }
+    else if (which == 1) { w[2] |= (swz << 17) | (mux << 11) | (reg << 13); }
+    else { w[2] |= (swz << 2) | (reg >> 2); w[3] |= (mux << 28) | ((reg & 3) << 30); }
+}
 
 static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
@@ -187,13 +202,153 @@ int main(void)
     mf(0x1080 + 0x24, 1.0f);                          /* light 1 out of range: only light 0 */
     m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
     CHECK((s_be.v[0].diffuse & 0x0000FF00u) == 0);
+
+    /* Emission from the vertex, whose colour is 0x804020: added as SET_MATERIAL_EMISSION
+     * says (1, as D3D sets it), to the scene's ambient and the lights; likewise ambient,
+     * with the global one there. Without COLOR_MATERIAL the register is not read. */
+    m(0x03BC, 1);
+    mf(0x1000 + 0x0C, 0.2f);
+    mf(0x0A10, 0.2f);
+    for (i = 0; i < 3; i++)
+        mf(0x03A8 + 4 * i, 1.0f);
+    m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+    CHECK(s_be.v[0].diffuse == 0xFF660000u);          /* 0.2 + 0.2 */
+    m(0x0298, 1);
+    m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+    CHECK(s_be.v[0].diffuse == 0xFFE64020u);          /* and 0x80 / 255, ... */
+    for (i = 0; i < 3; i++)
+        mf(0x03A8 + 4 * i, 0.5f);
+    m(0x0298, 1u << 2);
+    m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+    CHECK(s_be.v[0].diffuse == 0xFFA62010u);
+    m(0x0298, 2);                                     /* the specular colour */
+    m(0x1730, 0x3100); m(0x1770, 0 | (4 << 4) | (4 << 8));
+    for (i = 0; i < 3; i++)
+        put32(0x3100 + 4 * i, 0xFF00FF00u);
+    m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+    CHECK(s_be.v[0].diffuse == 0xFF668000u);
+    m(0x1770, 2);
+    m(0x0298, 0);
+    for (i = 0; i < 3; i++)
+        mf(0x03A8 + 4 * i, 0.0f);
+    mf(0x0A10, 0.0f);
     m(0x0314, 0);
+
+    /* A texture matrix, row by row, for stage 0 where it is enabled. On a 1x1
+     * texture u and v are the coordinates themselves: vertex 1's (3, 4) become
+     * (-2 * 4 + 0.5, 3 * 3 + 0.25). */
+    {
+        static const float tm[16] = { 0, -2, 0, 0.5f,   3, 0, 0, 0.25f,
+                                      0, 0, 1, 0,       0, 0, 0, 2 };
+
+        m(0x1B04, 2u << 4 | 6u << 8 | 1u << 16);   /* stage 0: 2D, A8R8G8B8 swizzled, 1x1 */
+        for (i = 0; i < 6; i++)
+            putf(0x4800 + 4 * i, (float)(i + 1));
+        m(0x1720 + 4 * 9, 0x4800); m(0x1760 + 4 * 9, 2 | (2 << 4) | (8 << 8));  /* attr 9: float2 */
+        for (i = 0; i < 16; i++)
+            mf(0x06C0 + 4 * i, tm[i]);
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 3) && near_(s_be.v[1].v, 4));
+        m(0x0420, 1);                                 /* SET_TEXTURE_MATRIX_ENABLE, stage 0 */
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, -7.5f) && near_(s_be.v[1].v, 9.25f));
+        m(0x0420, 0);
+        m(0x1760 + 4 * 9, 2);
+        m(0x1B04, 0);
+    }
+
+    /* Stage 0's coordinates from the normal and the view direction, on a 1x1
+     * texture. Vertex 1 is at (1, 1, 1) before the eye, its normal at
+     * (0, 0.6, -0.8); the stream's coordinates are (7, 8). */
+    {
+        static const float mv[16] = { 0, -1, 0, 0,   1, 0, 0, 0,   0, 0, 1, 1,   0, 0, 0, 1 };
+        static const float inv[16] = { 0, -2, 0, 0,   2, 0, 0, 0,   0, 0, 2, 0 };
+        static const float twice[16] = { 2, 0, 0, 0,   0, 2, 0, 0,   0, 0, 2, 0,   0, 0, 0, 1 };
+        static const float I[16] = { 1, 0, 0, 0,   0, 1, 0, 0,   0, 0, 1, 0,   0, 0, 0, 1 };
+
+        m(0x1B04, 2u << 4 | 6u << 8 | 1u << 16);
+        for (i = 0; i < 3; i++) {
+            putf(0x4A00 + 12 * i, 0.6f); putf(0x4A04 + 12 * i, 0); putf(0x4A08 + 12 * i, -0.8f);
+            putf(0x4900 + 8 * i, 7); putf(0x4904 + 8 * i, 8);
+        }
+        m(0x1728, 0x4A00); m(0x1768, 2 | (3 << 4) | (12 << 8));        /* attr 2: float3 */
+        m(0x1720 + 4 * 9, 0x4900); m(0x1760 + 4 * 9, 2 | (2 << 4) | (8 << 8));
+        for (i = 0; i < 16; i++) {
+            mf(0x0480 + 4 * i, mv[i]);
+            mf(0x0580 + 4 * i, inv[i]);
+            mf(0x06C0 + 4 * i, twice[i]);
+        }
+        for (i = 0; i < 3; i++)
+            m(0x03C0 + 4 * i, 0x8511);               /* the normal, as long as it is */
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 0) && near_(s_be.v[1].v, 1.2f));
+        m(0x03A4, 1);                                 /* SET_NORMALIZATION_ENABLE */
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 0) && near_(s_be.v[1].v, 0.6f));
+        for (i = 0; i < 3; i++)
+            m(0x03C0 + 4 * i, 0x8512);               /* the view direction, reflected */
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 0.57735f) && near_(s_be.v[1].v, 0.71591f));
+        m(0x0420, 1);                                 /* through the matrix */
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 1.15470f) && near_(s_be.v[1].v, 1.43183f));
+        m(0x0420, 0);
+        m(0x03C0, 0);                                 /* each for itself */
+        m(0x03C8, 0);
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 7) && near_(s_be.v[1].v, 0.71591f));
+        m(0x03C0, 0x2402);                            /* a sphere map */
+        m(0x03C4, 0x2402);
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 0.67297f) && near_(s_be.v[1].v, 0.71449f));
+        m(0x1768, 2);                                 /* no normal: the stream's */
+        m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
+        CHECK(near_(s_be.v[1].u, 7) && near_(s_be.v[1].v, 8));
+
+        m(0x03C0, 0);
+        m(0x03C4, 0);
+        m(0x03A4, 0);
+        m(0x1728, 0x4000); m(0x1768, 2 | (3 << 4) | (12 << 8));
+        m(0x1760 + 4 * 9, 2);
+        m(0x1B04, 0);
+        for (i = 0; i < 16; i++)
+            mf(0x0480 + 4 * i, I[i]);
+    }
 
     /* Anti-aliasing off: the same transform lands unscaled. */
     m(0x0208, 0x0008);
     m(0x17FC, 5); m(0x1810, 2u << 24); m(0x17FC, 0);
     CHECK(s_be.surf.aa_sx == 1 && s_be.surf.width == 640);
     CHECK(near_(s_be.v[1].x, 640.0f) && near_(s_be.v[1].y, 480.0f));
+
+    /* The same triangle with its vertices in the pushbuffer: an inline array,
+     * packed as the formats above say, then immediate mode. */
+    {
+        static const float at[3][3] = { { -1, -1, 0 }, { 1, -1, 0 }, { 0, 1, 0 } };
+        int draws = s_be.draws, way, k;
+
+        for (way = 0; way < 2; way++) {
+            m(0x17FC, 5);
+            for (i = 0; i < 3; i++) {
+                if (way == 0) {
+                    for (k = 0; k < 3; k++)
+                        mf(0x1818, at[i][k]);             /* INLINE_ARRAY: position */
+                    mf(0x1818, 0); mf(0x1818, 0); mf(0x1818, 1);       /* normal */
+                    m(0x1818, 0xFF804020u);                            /* diffuse */
+                } else {
+                    m(0x1940 + 4 * 3, 0xFF204080u);       /* SET_VERTEX_DATA4UB, diffuse */
+                    for (k = 0; k < 3; k++)
+                        mf(0x1500 + 4 * k, at[i][k]);     /* SET_VERTEX3F */
+                }
+            }
+            m(0x17FC, 0);
+            CHECK(s_be.draws == draws + 1 + way && s_be.count == 3);
+            CHECK(near_(s_be.v[0].x, 0)   && near_(s_be.v[0].y, 480));
+            CHECK(near_(s_be.v[1].x, 640) && near_(s_be.v[1].y, 480));
+            CHECK(near_(s_be.v[2].x, 320) && near_(s_be.v[2].y, 0));
+            CHECK(s_be.v[0].diffuse == 0xFF804020u);
+        }
+    }
 
     /* A triangle strip of four vertices is two triangles. With
      * RECOMP_STRIP_ALT_WINDING the second one (odd) is emitted with its first two
@@ -259,6 +414,60 @@ int main(void)
     nv2a_pb_exec_method(5, 0x0310, 0x11111111u);
     CHECK(s_pgraph_400b10 == 0x11111111u);
     nv2a_pb_set_semaphore_target(0x5000);
+
+    /* The same vertices through the fixed function and through a program as
+     * D3D's end, with the same matrix, land on the same bits: a title draws a
+     * light's pass with a program and a depth test of EQUAL over a
+     * fixed-function pass. Dividing by w, the fixed function's quotient
+     * missed the program's product by a bit at some vertices. */
+    {
+        const float M[16] = { 289.7f, 13.1f, 160.3f, 412.9f,
+                              -7.3f, -251.9f, 120.1f, 300.7f,
+                              0.0301f, 0.1137f, 0.49731f, 1.7313f,
+                              0.0317f, 0.1171f, 1.0133f, 2.3719f };
+        Nv2aVertex ffp[15];
+        uint32_t ins[5][4], k, n = 15, seed = 12345u;
+
+        for (i = 0; i < n * 3; i++) {
+            seed = seed * 1103515245u + 12345u;
+            putf(0x2000 + 4 * i, (float)((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f);
+        }
+        for (i = 0; i < 16; i++)
+            mf(0x0680 + 4 * i, M[i]);
+        for (i = 0; i < 4; i++)
+            nv2a_vsh_set_constant(i, &M[4 * i]);
+        mf(0x0A20, 0.53125f); mf(0x0A24, 0.53125f); mf(0x0A28, 0.0f);
+        m(0x1E94, 0);                                 /* fixed */
+        m(0x17FC, 5); m(0x1810, (n - 1) << 24); m(0x17FC, 0);
+        CHECK(s_be.count == n);                       /* none clipped: 0 < z < w */
+        memcpy(ffp, s_be.v, sizeof ffp);
+
+        /* dp4 o[0].w, v0, c[3]; dp4 o[0].x/.y/.z, v0, c[0..2], the .y one with
+         * rcc R1.x, R12.w; mad o[0].xyz, R12, R1.x, c[59]. */
+        memset(ins, 0, sizeof ins);
+        for (k = 0; k < 4; k++) {
+            static const uint32_t row[4] = { 3, 0, 1, 2 }, mask[4] = { 1, 8, 4, 2 };
+            ins[k][1] = (7u << 21) | (row[k] << 13);
+            vsh_src(ins[k], 0, 2, 0, 0x1B); vsh_src(ins[k], 1, 3, 0, 0x1B);
+            ins[k][3] |= (mask[k] << 12) | (1u << 11);
+        }
+        ins[2][1] |= 3u << 25;
+        vsh_src(ins[2], 2, 1, 12, 0xFF);
+        ins[2][3] |= (7u << 20) | (8u << 16);
+        ins[4][1] = (4u << 21) | (59u << 13);
+        vsh_src(ins[4], 0, 1, 12, 0x1B); vsh_src(ins[4], 1, 1, 1, 0x00);
+        vsh_src(ins[4], 2, 3, 0, 0x1B);
+        ins[4][3] |= (0xEu << 12) | (1u << 11) | 1u;
+        for (k = 0; k < 5; k++)
+            nv2a_vsh_set_instruction(k, ins[k]);
+        m(0x1E94, 2);                                 /* program */
+        m(0x17FC, 5); m(0x1810, (n - 1) << 24); m(0x17FC, 0);
+        CHECK(s_be.count == n);
+        for (i = 0; i < n; i++)
+            CHECK(memcmp(&ffp[i].x, &s_be.v[i].x, 3 * sizeof(float)) == 0);
+        m(0x1E94, 0);
+        mf(0x0A20, 0.0f); mf(0x0A24, 0.0f);
+    }
 
     /* Clears and flips reach the back end. */
     m(0x1D90, 0xFF102030u);                           /* SET_COLOR_CLEAR_VALUE */

@@ -635,6 +635,7 @@ void xbox_SetCrtLockTable(uint32_t table_va, uint32_t count);
 void xbox_SetDeferredIoApc(int on);
 
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
@@ -924,6 +925,7 @@ enum {
     XBOX_IRQ_APU,
     XBOX_IRQ_OHCI,
     XBOX_IRQ_NIC,
+    XBOX_IRQ_PGRAPH,        /* a software-method trap (RECOMP_PGRAPH_TRAP) */
     XBOX_IRQ_LINES
 };
 /* What xbox_IrqPost tells the device model to do. */
@@ -942,6 +944,9 @@ int     xbox_IrqSafePointsOn(void);
  * calls it on g_esp (a worker stack the caller set up) at the device IRQL. */
 void    xbox_IrqSetHandler(int line, void (*run)(void));
 int     xbox_IrqPost(int line);
+/* PGRAPH has latched a trap (xbox_Nv2aPgraphRaise): call the NV2A ISR from
+ * the timer thread, which has a guest stack. */
+void    xbox_Nv2aRaiseGpuIrq(void);
 void    xbox_IrqSafePoint(void);
 /* The [IRQ] summary line, once per 600 vblanks when anything was posted. */
 void    xbox_IrqReport(void);

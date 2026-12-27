@@ -47,6 +47,7 @@ static uint32_t s_tot_calls;
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
 
 /* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
@@ -85,12 +86,12 @@ static int pb_walk_enabled(void)
  * (about 40% of its thread in X-Men Legends' levels). */
 static uint16_t s_seen_slot[8][0x2000 / 4];
 
-static void note(uint32_t subch, uint32_t method)
+static void note(uint32_t subch, uint32_t method, uint32_t words)
 {
     uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
 
     if (*slot) {
-        s_seen[*slot - 1].count++;
+        s_seen[*slot - 1].count += words;
         return;
     }
     if (s_seen_count >= PB_MAX_METHODS) {
@@ -107,7 +108,7 @@ static void note(uint32_t subch, uint32_t method)
     if (s_seen_count < PB_MAX_METHODS) {
         s_seen[s_seen_count].method = method;
         s_seen[s_seen_count].subch  = subch;
-        s_seen[s_seen_count].count  = 1;
+        s_seen[s_seen_count].count  = words;
         s_seen_count++;
         *slot = (uint16_t)s_seen_count;
     }
@@ -396,6 +397,25 @@ void nv2a_pb_resync(uint32_t get_phys)
     s_pub = s_get;
 }
 
+/* How many of the `left` words at `p` the executor took at once, all for one
+ * method: no more than it does in a fraction of a microsecond. */
+#define PB_RUN_WORDS 128u
+static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint32_t *p,
+                         uint32_t left)
+{
+    uint32_t n = left < PB_RUN_WORDS ? left : PB_RUN_WORDS;
+
+#if defined(__ORBIS__) || defined(__XSDK__)
+    /* These have bursts of their own (pb_consume), GET moves with every word
+     * there, and the 360's guest RAM is mapped a page at a time. */
+    return 0;
+#endif
+    if (!s_exec_enabled || !noninc || subch || n < 2 || !nv2a_pb_exec_run(method, p, n))
+        return 0;
+    note(subch, method, n);
+    return n;
+}
+
 /* Feed the parameters of the method in progress to the survey and the
  * executor, up to PUT. */
 /* The walk's GET register while it runs (NULL: not executing). */
@@ -445,12 +465,23 @@ static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 #endif
     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
-        uint32_t param = xbox_rd32((0x80000000u | s_get));
+        const uint32_t *p = (const uint32_t *)XBOX_VA8(0x80000000u | s_get);
+        uint32_t param = xbox_le32(p), end = put > s_get && put < PB_RAM_BYTES ? put : PB_RAM_BYTES;
+        uint32_t room = (end - s_get) / 4;
+        uint32_t n = exec_run(s_pend_subch, m, s_pend_noninc, p,
+                              s_pend_left < room ? s_pend_left : room);
 
+        if (n) {
+            s_get = (s_get + 4 * n) & PB_PHYS_MASK;
+            s_pend_i += n;
+            s_pend_left -= n;
+            *words += n;
+            continue;
+        }
 #if defined(__ORBIS__) || defined(__XSDK__)
         if (!s_pb_quiet)
 #endif
-            note(s_pend_subch, m);
+            note(s_pend_subch, m, 1);
         /* Same walk, two consumers: the survey counts, the executor
          * acts. Keeping them on one decode means they can never
          * disagree about what the stream said. */
@@ -732,11 +763,18 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
 
             for (uint32_t i = 0; i < count && va < end_va; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
-                note(subch, m);
-                if (s_exec_enabled)
-                    exec_word(subch, m, xbox_rd32(va));
-                va += 4;
-                words++;
+                uint32_t room = (end_va - va) / 4;
+                uint32_t n = exec_run(subch, m, noninc, (const uint32_t *)XBOX_VA8(va),
+                                      count - i < room ? count - i : room);
+                if (!n) {
+                    n = 1;
+                    note(subch, m, 1);
+                    if (s_exec_enabled)
+                        exec_word(subch, m, xbox_rd32(va));
+                }
+                va += 4 * n;
+                words += n;
+                i += n - 1;
             }
             continue;
         }
@@ -772,4 +810,48 @@ static void pb_scan_segment(uint32_t start_va, uint32_t end_va)
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;
+}
+
+/* Where the first top-level JUMP from va points, and the address just past
+ * it, without running anything (0: none before end_va or the window's end). */
+static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
+{
+    const uint32_t window_end = 0x80000000u + PB_RAM_BYTES;
+
+    if (end_va > window_end)
+        end_va = window_end;
+    while (va < end_va) {
+        uint32_t w = xbox_rd32(va);
+
+        va += 4;
+        if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u) {
+            *after = va;
+            return 0x80000000u | (((w & 3u) == 1u ? w : w & 0x1FFFFFFFu)
+                                  & 0x0FFFFFFCu);
+        }
+        if ((w & 0x00030003u) == 0u)            /* skip the parameters */
+            va += ((w >> 18) & 0x7FFu) * 4u;
+    }
+    return 0;
+}
+
+/* PUT came back below where it was: the ring wrapped. The title left a JUMP
+ * to the ring's start where it stopped writing, so walk up to that JUMP and
+ * carry on from its target to PUT, as the GPU does. Returns 0, having run
+ * nothing, when no JUMP to at or below PUT turns up (a reset or a new
+ * device, not a wrap: the words past the last PUT are stale), and the caller
+ * falls back to the bounds it has learned.
+ *
+ * The lowest PUT ever seen is not the ring's start once a title has made a
+ * second device: it can point into the first device's freed pushbuffer. */
+int nv2a_pb_scan_wrap(uint32_t start_va, uint32_t put_va)
+{
+    uint32_t after = 0;
+    uint32_t target = pb_find_jump(start_va, start_va + 0x400000u, &after);
+
+    if (!target || target > put_va)
+        return 0;
+    nv2a_pb_scan_segment(start_va, after);
+    nv2a_pb_scan_segment(target, put_va);
+    return 1;
 }

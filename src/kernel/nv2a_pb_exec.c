@@ -1723,6 +1723,7 @@ static uint32_t linear_twin(uint32_t fmt)
 {
     switch (fmt) {
     case 0x00: return 0x13;                /* L8        -> LIN_L8        */
+    case 0x01: return 0x1B;                /* AY8       -> LIN_AY8       */
     case 0x02: return 0x10;                /* A1R5G5B5  -> LIN_A1R5G5B5  */
     case 0x03: return 0x1C;                /* X1R5G5B5  -> LIN_X1R5G5B5  */
     case 0x04: return 0x1D;                /* A4R4G4B4  -> LIN_A4R4G4B4  */
@@ -1733,6 +1734,8 @@ static uint32_t linear_twin(uint32_t fmt)
     default:   return fmt;                 /* already linear, or unhandled */
     }
 }
+
+static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word);
 
 /* Texel u of row (or swizzled image) p in linear format fmt: the formats
  * sample_tex and the whole-texture decode (nv2a_backend_decode_texture) read. */
@@ -1822,6 +1825,9 @@ static inline int texel_fmt(const Texture *t, uint32_t fmt, const uint8_t *p,
     case 0x1F:                                      /* LIN_A8 */
         *argb = ((uint32_t)p[u] << 24) | 0x00FFFFFFu;
         return 1;
+    case 0x1B:                                      /* LIN_AY8: one byte, all four */
+        *argb = (uint32_t)p[u] * 0x01010101u;
+        return 1;
 
     /* 4:2:2 packed YUV, two texels per four bytes.
      *
@@ -1882,6 +1888,13 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
     v = wrap_coord(v, t->height, t->addr_v);
 
     fmt = t->color;
+    /* A D24S8 depth buffer read as a linear 32-bit colour texture, as a title
+     * copies its shadow map: its depths are on the host, not in guest memory. */
+    if ((fmt == 0x12 || fmt == 0x1E) && !face_offset && zbuf_word(base, u, v, argb)) {
+        if (fmt == 0x1E)                            /* LIN_X8R8G8B8 */
+            *argb |= 0xFF000000u;
+        return 1;
+    }
     if (d3d8_format_dxt_block_bytes(fmt)) {
         /* Decoded blocks, direct-mapped by address. Every texel of a DXT
          * texture decodes its whole 4x4 block, and bilinear reads four
@@ -2480,9 +2493,8 @@ static uint32_t vertex_color(uint32_t index)
  * fixed-function batch shares the program path's near-plane clipping,
  * texturing, combiners and depth buffer.
  *
- * ponytail: no texture-coordinate generation or texture matrices (texture
- * coordinates are taken from the attribute streams as they are), no fog
- * coordinate, no specular, no point sprites. */
+ * ponytail: of the texture-coordinate generation no linear modes (the stream's
+ * coordinates stay), no fog coordinate, no specular, no point sprites. */
 
 /* Is this batch transformed by the fixed-function unit? Inline-array batches
  * too: the hardware feeds them through the same transform, and a title that
@@ -2514,7 +2526,9 @@ static int batch_is_ffp(void)
  * emission + material ambient * global ambient into SCENE_AMBIENT_COLOR, so
  * the hardware sum is simply
  *   colour = scene_ambient + sum_i atten_i * (ambient_i + diffuse_i * max(0, N.L_i))
- * with alpha from SET_MATERIAL_ALPHA. Everything is in eye space.
+ * with alpha from SET_MATERIAL_ALPHA. With emission or ambient taken from the
+ * vertex, D3D puts what its colour is multiplied by into SET_MATERIAL_EMISSION
+ * instead: 1, or the global ambient. Everything is in eye space.
  *
  * ponytail: normals go through the model-view matrix itself rather than the
  * inverse transpose (exact for rotations and uniform scale), no specular, no
@@ -2828,10 +2842,19 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
     if (fabsf(w) <= 1e-6f)
         return 0;
 
+    /* Divided as D3D's vertex programs end (RCC of w, then a MAD with the
+     * offset), not by w: a title may draw a light over a fixed-function pass
+     * with a program and a depth test of EQUAL, and a quotient differs from
+     * the program's product in the last bit at a part of the pixels. */
     memset(out, 0, sizeof *out);
-    out->pos[0] = (clip[0] / w + off[0]) * s_gpu.aa_sx;
-    out->pos[1] = (clip[1] / w + off[1]) * s_gpu.aa_sy;
-    out->pos[2] = clip[2] / w + off[2];
+    {
+        float r = nv2a_vsh_rcc(w);
+
+        for (i = 0; i < 3; i++)
+            out->pos[i] = clip[i] * r + off[i];
+    }
+    out->pos[0] *= s_gpu.aa_sx;
+    out->pos[1] *= s_gpu.aa_sy;
     out->pos[3] = w;
 
     if (!lit_color(index, c) && !fetch_attr(color_attr(), index, c))
@@ -3195,9 +3218,45 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  * the title does reads it back, so a float buffer per zeta offset is enough. */
 #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
 #define NV_ZBUF_H 1024
-static struct { uint32_t offset; float *z; } s_zbufs[4];
+static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
 static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
 static int s_zbuf_next;
+
+/* The depth at (x, y) of the depth buffer at `addr` (resolved), and its bits,
+ * if the rasteriser has one there: a title reading its depth buffer as a
+ * texture reads it here, not in guest memory. */
+static int zbuf_read(uint32_t addr, uint32_t x, uint32_t y, float *z, uint32_t *bits)
+{
+    int i;
+
+    if (x >= NV_ZBUF_W || y >= NV_ZBUF_H)
+        return 0;
+    for (i = 0; i < 4; i++)
+        if (s_zbufs[i].z && s_zbufs[i].addr == addr) {
+            *z = s_zbufs[i].z[(size_t)y * NV_ZBUF_W + x];
+            *bits = s_zbufs[i].bits;
+            return 1;
+        }
+    return 0;
+}
+
+/* Texel (x, y) of a 32-bit colour texture at `addr` when that is a D24S8
+ * depth buffer: the word the hardware keeps, depth in the top 24 bits. The
+ * stencil is not kept, so its byte reads 0. */
+static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word)
+{
+    float z;
+    uint32_t bits;
+
+    if (!zbuf_read(addr, x, y, &z, &bits) || bits != 24)
+        return 0;
+    /* Rounded before it is clamped: 16777215 + 0.5 is 16777216 in a float,
+     * which shifts out of the word and reads as the nearest depth. */
+    z = rintf(z);
+    z = z < 0.0f ? 0.0f : (z > 16777215.0f ? 16777215.0f : z);
+    *word = (uint32_t)z << 8;
+    return 1;
+}
 
 static float zclear_value(void)
 {
@@ -3223,6 +3282,8 @@ static float *zbuf_current(int create)
     if (!s_zbufs[i].z)
         return NULL;
     s_zbufs[i].offset = s_gpu.zeta_offset;
+    s_zbufs[i].addr = dma_resolve(s_gpu.zeta_offset);   /* once, not per texel */
+    s_zbufs[i].bits = ((s_gpu.format >> 4) & 0xF) == 1 ? 16 : 24;   /* Z16, else Z24S8 */
     for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
         s_zbufs[i].z[k] = 3.4e38f;
     return s_zbufs[i].z;
@@ -3425,6 +3486,92 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
         out[0] = out[1] = out[2] = out[3] = 1.0f;
 }
 
+/* Bits of depth in a texture of a depth buffer's format (D24S8, D16, swizzled
+ * or linear), 0 for any other format. Float depths are not read. */
+static uint32_t depth_texel_bits(uint32_t fmt)
+{
+    switch (fmt) {
+    case 0x2A: case 0x2E: return 24;              /* D24S8, LIN_D24S8 */
+    case 0x2C: case 0x30: return 16;              /* D16, LIN_D16     */
+    default:              return 0;
+    }
+}
+
+/* The depth at texel (u, v) of a depth texture. A title samples the depth
+ * buffer it drew (shadow maps): the rasteriser keeps that one on the host,
+ * not in guest memory, so it is read from there when the texture's address is
+ * a depth buffer's; otherwise from the texture's own memory. */
+static float depth_texel(const Texture *t, int32_t u, int32_t v, uint32_t bits)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t bpp = bits == 24 ? 4 : 2, word = 0;  /* D24S8: depth and stencil in a word */
+
+    if (t->border_color
+        && ((t->addr_u == 4 && (u < 0 || u >= (int32_t)t->width))
+         || (t->addr_v == 4 && (v < 0 || v >= (int32_t)t->height))))
+        word = t->border;
+    else {
+        uint32_t x = wrap_coord((uint32_t)u, t->width, t->addr_u);
+        uint32_t y = wrap_coord((uint32_t)v, t->height, t->addr_v), zbits;
+        float z;
+        if (zbuf_read(t->offset, x, y, &z, &zbits))
+            return z;
+        if (d3d8_format_is_swizzled(t->color))
+            memcpy(&word, mem + t->offset
+                   + (size_t)swizzle_offset(x, y, t->width, t->height) * bpp, bpp);
+        else
+            memcpy(&word, mem + t->offset + (size_t)y * t->pitch + (size_t)x * bpp, bpp);
+    }
+    return bits == 24 ? (float)(word >> 8) : (float)(word & 0xFFFFu);
+}
+
+/* SET_SHADOW_COMPARE_FUNC: does the coordinate compare so with the depth? */
+static float shadow_compared(float ref, float z)
+{
+    switch (s_reg[0x1E6C / 4] & 7) {
+    case 0:  return 0.0f;
+    case 1:  return ref >  z ? 1.0f : 0.0f;
+    case 2:  return ref == z ? 1.0f : 0.0f;
+    case 3:  return ref >= z ? 1.0f : 0.0f;
+    case 4:  return ref <  z ? 1.0f : 0.0f;
+    case 5:  return ref != z ? 1.0f : 0.0f;
+    case 6:  return ref <= z ? 1.0f : 0.0f;
+    default: return 1.0f;
+    }
+}
+
+/* A depth texture sampled at (u, v) with r = `ref`, both divided by q: how
+ * many of the texels pass the compare, all four channels alike. With a
+ * linear filter, the four around the point weighted as a bilinear tap. */
+static void rc_shadow(const Texture *t, float u, float v, float ref,
+                      uint32_t bits, float out[4])
+{
+    float most = bits == 24 ? 16777215.0f : 65535.0f, r;
+    int j;
+
+    if (tex_size_from_format(t->color)) {
+        u *= (float)t->width;
+        v *= (float)t->height;
+    }
+    ref = ref < 0.0f ? 0.0f : (ref > most ? most : ref);
+    if (((t->filter >> 24) & 0xF) == 1) {         /* MAG nearest */
+        r = shadow_compared(ref, depth_texel(t, (int32_t)floorf(u),
+                                             (int32_t)floorf(v), bits));
+    } else {
+        float fu = u - 0.5f, fv = v - 0.5f;
+        int32_t iu = (int32_t)floorf(fu), iv = (int32_t)floorf(fv);
+        float wu = fu - (float)iu, wv = fv - (float)iv;
+        float p00 = shadow_compared(ref, depth_texel(t, iu,     iv,     bits));
+        float p10 = shadow_compared(ref, depth_texel(t, iu + 1, iv,     bits));
+        float p01 = shadow_compared(ref, depth_texel(t, iu,     iv + 1, bits));
+        float p11 = shadow_compared(ref, depth_texel(t, iu + 1, iv + 1, bits));
+        r = (p00 * (1.0f - wu) + p10 * wu) * (1.0f - wv)
+          + (p01 * (1.0f - wu) + p11 * wu) * wv;
+    }
+    for (j = 0; j < 4; j++)
+        out[j] = r;
+}
+
 /* What texture stage `st` contributes, by its SHADER_STAGE_PROGRAM mode
  * (xemu psh.c). Returns 0 when a clip-plane stage kills the pixel. */
 static int rc_stage_fetch(int st, const float c[4], const float *cx,
@@ -3439,6 +3586,10 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
         out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
         return 1;
     case 1: case 2:                               /* PROJECT2D / 3D */
+        if (depth_texel_bits(t->color) && t->valid) {
+            rc_shadow(t, c[0] / q, c[1] / q, c[2] / q, depth_texel_bits(t->color), out);
+            return 1;
+        }
         if (cx && cy) {                           /* neighbours: the gradient */
             float qx = cx[3] != 0.0f ? cx[3] : 1.0f, qy = cy[3] != 0.0f ? cy[3] : 1.0f;
             float u = c[0] / q, v = c[1] / q;
@@ -3546,8 +3697,11 @@ typedef struct {
     const float *a, *b, *c;
     float iw[3], uv[3][2], stc[3][4][4], vfog[3], fogc[4], inv_area;
     float dl[3][2];                  /* d(l0,l1,l2)/dx and /dy, for texel gradients */
+    float zlo, zhi;                  /* the corners' depth range */
+    float zmax;                      /* largest depth the zeta format holds */
     float *zb;
     int minx, maxx, miny, maxy, use_rc, textured;
+    float zoff;                      /* polygon offset; stays in [0, zmax] */
 } XfTri;
 
 typedef struct { uint64_t depth_fail, pixels; uint32_t zpass; } XfCount;
@@ -3607,6 +3761,19 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
             /* w1 is opposite a, w2 opposite b, w0 opposite c. */
             l0 = w1 * T->inv_area; l1 = w2 * T->inv_area; l2 = w0 * T->inv_area;
             z = l0 * a[2] + l1 * b[2] + l2 * c[2];
+            /* Interpolated in float, a quad drawn exactly at the far plane
+             * (z = 0xFFFFFF, as 2D movie backdrops are) rounds to 0x1000000
+             * in scattered pixels and then fails LEQUAL against the cleared
+             * buffer: vertical streaks through every movie. Interpolation
+             * can never leave the corners' own range, so clamp to that, not
+             * to the zeta range: a triangle wholly beyond the far plane must
+             * still fail the test against a cleared buffer. */
+            if (z > T->zhi) z = T->zhi;
+            else if (z < T->zlo) z = T->zlo;
+            if (T->zoff != 0.0f) {        /* polygon offset, see raster_xf_triangle */
+                z += T->zoff;
+                z = z < 0.0f ? 0.0f : (z > T->zmax ? T->zmax : z);
+            }
             {
                 float *zp = T->zb ? &T->zb[(size_t)y * NV_ZBUF_W + x] : NULL;
                 int shade = (s_gpu.color_mask & 0x01010101u) || s_gpu.alpha_test;
@@ -3619,16 +3786,21 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                 }
                 argb = 0;
                 if (shade) {
+                    /* Colours and fog as the texture coordinates: across the
+                     * triangle in the eye's space, weighted by 1 / w. Linear on
+                     * the screen, a triangle whose near corners lie far off
+                     * the surface takes the far corner's colour alone. */
+                    float m0 = l0 * T->iw[0], m1 = l1 * T->iw[1], m2 = l2 * T->iw[2];
+                    pw = m0 + m1 + m2;
                     for (k = 0; k < 4; k++)
-                        col[k] = l0 * va->d0[k] + l1 * vb->d0[k] + l2 * vc->d0[k];
-                    pw = l0 * T->iw[0] + l1 * T->iw[1] + l2 * T->iw[2];
+                        col[k] = (m0 * va->d0[k] + m1 * vb->d0[k] + m2 * vc->d0[k]) / pw;
                     if (T->use_rc) {
                         float d1[4], fog[4], t[4][4], out[4], tc[4];
                         int st, j, keep = 1;
                         for (k = 0; k < 4; k++)
-                            d1[k] = l0 * va->d1[k] + l1 * vb->d1[k] + l2 * vc->d1[k];
+                            d1[k] = (m0 * va->d1[k] + m1 * vb->d1[k] + m2 * vc->d1[k]) / pw;
                         fog[0] = T->fogc[0]; fog[1] = T->fogc[1]; fog[2] = T->fogc[2];
-                        fog[3] = l0 * T->vfog[0] + l1 * T->vfog[1] + l2 * T->vfog[2];
+                        fog[3] = (m0 * T->vfog[0] + m1 * T->vfog[1] + m2 * T->vfog[2]) / pw;
                         for (st = 0; st < 4 && keep; st++) {
                             if (!((s_gpu.rc.stage_program >> (st * 5)) & 0x1F)) {
                                 t[st][0] = t[st][1] = t[st][2] = 0.0f;
@@ -3813,6 +3985,7 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
     int n = raster_pool_size(), k;
 
     if (n <= 1 || px < NV_RASTER_MT_MIN_PIXELS) {
+        s_raster_last_workers = 1;
         for (k = 0; k < ntris; k++)
             xf_rows(&T[k], T[k].miny, 1, total);
         return;
@@ -4108,11 +4281,14 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     T.bpp = surface_bpp();
     T.textured = s_gpu.texs[0].valid && !s_xf_no_tex;
     T.use_rc = s_gpu.rc_seen && !no_rc;
+    T.zmax = ((s_gpu.format >> 4) & 0xF) == 1 ? 65535.0f : 16777215.0f;
     T.va = va; T.vb = vb; T.vc = vc;
 
     v[0] = va; v[1] = vb; v[2] = vc;
     a = va->pos; b = vb->pos; c = vc->pos;
     T.a = a; T.b = b; T.c = c;
+    T.zlo = fminf(a[2], fminf(b[2], c[2]));
+    T.zhi = fmaxf(a[2], fmaxf(b[2], c[2]));
     if (T.bpp != 4 && T.bpp != 2)
         return;
     if (!s_hw_clip && (a[3] <= 0.0f || b[3] <= 0.0f || c[3] <= 0.0f)) {
@@ -4199,6 +4375,18 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     T.dl[0][0] = -(c[1] - b[1]) * T.inv_area;  T.dl[0][1] = (c[0] - b[0]) * T.inv_area;
     T.dl[1][0] = -(a[1] - c[1]) * T.inv_area;  T.dl[1][1] = (a[0] - c[0]) * T.inv_area;
     T.dl[2][0] = -(b[1] - a[1]) * T.inv_area;  T.dl[2][1] = (b[0] - a[0]) * T.inv_area;
+    /* Polygon offset for filled triangles (shadow maps use it so a surface
+     * does not shadow itself): SCALE_FACTOR times the steeper of the depth
+     * slopes per pixel, plus BIAS depth steps. Depth here is in the buffer's
+     * own units, so one step is 1 for Z16 and Z24 alike. */
+    if (s_reg[0x0338 / 4] & 1) {             /* SET_POLY_OFFSET_FILL_ENABLE */
+        double dzdx = T.dl[0][0] * (double)a[2] + T.dl[1][0] * (double)b[2]
+                    + T.dl[2][0] * (double)c[2];
+        double dzdy = T.dl[0][1] * (double)a[2] + T.dl[1][1] * (double)b[2]
+                    + T.dl[2][1] * (double)c[2];
+        double m = fmax(fabs(dzdx), fabs(dzdy));
+        T.zoff = (float)(reg_f(0x0384) * m + reg_f(0x0388));  /* SCALE_FACTOR, BIAS */
+    }
 
     xf_queue_push(&T);
     (void)cnt;
@@ -4239,14 +4427,17 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
  * plane, see above), scaled like the vertices. Set by xf_set_viewport(). */
 static float s_xf_o[3];
 
-static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float t,
-                    Nv2aVshOutput *out)
+/* a * s + b * t, each weight computed on its own: with a vertex at 1e26 and
+ * t a hair under 1, a + (b - a) * t rounds t to 1 and cancels to 0, which put
+ * a clipped corner at the screen's origin. */
+static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
+                    float t, Nv2aVshOutput *out)
 {
     const float *pa = (const float *)a, *pb = (const float *)b;
     float *po = (float *)out;
     size_t i, n = sizeof(Nv2aVshOutput) / sizeof(float);
     for (i = 0; i < n; i++)
-        po[i] = pa[i] + (pb[i] - pa[i]) * t;
+        po[i] = pa[i] * s + pb[i] * t;
 }
 
 /* Signed distance of a vertex in (x*w, y*w, z*w, w) to clip plane `pl`:
@@ -4268,7 +4459,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
             out[m++] = *p;
         if ((dp >= 0.0f) != (dq >= 0.0f)) {
             Nv2aVshOutput *v = &out[m++];
-            xf_lerp(p, q, dp / (dp - dq), v);
+            xf_lerp(p, q, dq / (dq - dp), dp / (dp - dq), v);
             /* Exactly on the plane: at w in the 1e4s the lerp's rounding is
              * bigger than NV_CLIP_W, and a w <= 0 divides to inf/NaN. */
             if (pl == 0)
@@ -5522,6 +5713,17 @@ static void frame_trace_flip(void)
     }
 }
 
+/* Read once: asked for every method and every draw, and a getenv searches the
+ * whole environment. */
+static int exec_verbose(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+    return on;
+}
+
 static void draw_primitive(void)
 {
     float v[4];
@@ -5752,7 +5954,7 @@ static void draw_primitive(void)
         }
     }
 
-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
+    if (exec_verbose()) {
         static int shown;
         if (shown++ < 6) {
             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
@@ -6151,6 +6353,14 @@ void nv2a_pb_exec_walk_begin(void)
     s_walk_vbl = xbox_VblankCount();
 }
 
+/* Flips the title has made: its own frame count, which a pad movie
+ * (usb_gamepad.c) is keyed by. Read without a lock from another thread; a
+ * stale read is a frame late, which the movie tolerates anyway. */
+uint32_t nv2a_pb_exec_flip_count(void)
+{
+    return *(volatile uint32_t *)&s_gpu.flips;
+}
+
 /* RECOMP_FLIP_PACING: unset or 0 off (flips complete at once and frame
  * counters are bumped on every flip, as before), edge (D3D's rule: a late
  * frame waits for the next vblank), anything else on. Opt-in: it holds the
@@ -6467,6 +6677,39 @@ static void latch_clear_value(uint32_t reg, uint32_t value)
         xbox_st_le32((void *)r, value);
 }
 
+/* A run of one method's words, without the general dispatch: the indices and
+ * inline vertices of a draw, most of what a title sends. The same is done with
+ * each of them as below. 0: not such a method, nothing done. */
+int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
+{
+    uint32_t i;
+
+    if (!s_exec_inited || !n
+            || (method != NV097_ARRAY_ELEMENT16 && method != 0x1808
+                && method != NV097_INLINE_ARRAY))
+        return 0;
+    s_reg[method / 4] = xbox_le32(&p[n - 1]);
+    if (!s_gpu.prim)
+        return 1;
+    switch (method) {
+    case NV097_ARRAY_ELEMENT16:
+        for (i = 0; i < n && s_gpu.idx_count + 2 <= NV_MAX_INDICES; i++) {
+            s_gpu.idx[s_gpu.idx_count++] = xbox_le32(&p[i]) & 0xFFFF;
+            s_gpu.idx[s_gpu.idx_count++] = xbox_le32(&p[i]) >> 16;
+        }
+        break;
+    case 0x1808:                            /* ARRAY_ELEMENT32 */
+        for (i = 0; i < n && s_gpu.idx_count < NV_MAX_INDICES; i++)
+            s_gpu.idx[s_gpu.idx_count++] = xbox_le32(&p[i]);
+        break;
+    default:
+        for (i = 0; i < n && s_gpu.inline_count < NV_MAX_INLINE; i++)
+            s_gpu.inline_buf[s_gpu.inline_count++] = p[i];
+        break;
+    }
+    return 1;
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
@@ -6555,11 +6798,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_reg[(method & 0x1FFCu) / 4] = param;
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
-     * the values are visible. Cached: this runs for every method, and an
-     * uncached getenv here was a quarter of the executor's time. */
-    static int verbose = -1;
-    if (verbose < 0)
-        verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
+     * the values are visible. */
+    const int verbose = exec_verbose();
 #if defined(__XSDK__)
     if (!verbose && s_ftrace != 2 && subch == 0) {
         /* Fast path for high-frequency pure-register and vertex-array methods
@@ -6884,7 +7124,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * to D3D's interrupt handler on the console -- and now here too
          * (xbox_Nv2aGrTrap), except the swap's interval (method 1), which
          * the flip hold reads instead (nv2a_flip_hold.h). */
-        if (param && (param & 0x1Fu) != 1) {
+        if (param && xbox_Nv2aPgraphTrapOn()) {
+            /* RECOMP_PGRAPH_TRAP=1 (Windows): trapped through the PGRAPH page
+             * instead, the swap's interval too (xbox_memory_layout.c). */
+            if (xbox_Nv2aPgraphRaise((subch << 16) | method, param))
+                xbox_Nv2aPgraphWaitAck(100);
+        } else if (param && (param & 0x1Fu) != 1) {
             extern int xbox_Nv2aGrTrap(uint32_t subch, uint32_t method, uint32_t data);
             /* XDK D3D's software methods are numbered from 1 in the low
              * five bits (its handler's jump table); 0 it answers with
@@ -7022,7 +7267,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             PROF_ADD(NV2A_PROF_FLIP, t);
         }
 
-        if (verbose) {
+        if (exec_verbose()) {
             static unsigned n;
             if (n++ < 8) {
                 fprintf(stderr, "  [GPU] flip %u: read=%u write=%u\n",

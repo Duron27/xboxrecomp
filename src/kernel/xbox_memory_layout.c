@@ -24,7 +24,7 @@
 #include "xbox_va.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
-#include "platform/host_time.h"
+#include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1451,6 +1451,10 @@ static void framebuffer_probe_tick(void)
 #define NV2A_ACK_PMC_INTR_PCRTC     (1u << 24)
 #define NV2A_ACK_PCRTC_INTR_0       0x600100u
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
+/* The software-method trap's bits (below), which its acknowledgement owns. */
+#define NV2A_ACK_PGRAPH_INTR        0x400100u
+#define NV2A_ACK_PMC_INTR_PGRAPH    (1u << 12)
+static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
 
 /* Clear the request bits "hardware" would clear on its own.
  *
@@ -1466,13 +1470,14 @@ extern int xbox_Nv2aGrTrapPending(void);
 static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    int held = -1;  /* xbox_VblankAckHeld(), asked for at most once */
 
     if (!regs)
         return;
     for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
-        uint32_t mask = NV2A_ACK[i].busy_mask;
+        uint32_t mask = NV2A_ACK[i].busy_mask, vbl = 0, v;
         if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
             continue;
         /* A software-method trap in flight (kernel_bridge.c): its PGRAPH
@@ -1488,16 +1493,42 @@ static void nv2a_ack_busy_bits(int flip_held)
          * DPC's ack. Cleared here too, a pass that landed between the
          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
          * from the DPC: no ack, no count, and the title's present at
-         * vblank slipped a frame. */
-        if (xbox_VblankAckHeld()) {
+         * vblank slipped a frame.
+         *
+         * Asked only when a vblank bit is up, and once per call: this runs
+         * every 256 push-buffer words and on every kickoff, and the
+         * question reads the performance counter. Asked for each of the
+         * six registers on every call it was 11% of the executor thread
+         * in a JSRF level. */
+        if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+            vbl = NV2A_ACK_PMC_INTR_PCRTC;
+        else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+            vbl = NV2A_ACK_PCRTC_INTR_VBLANK;
+        v = xbox_le32((const void *)r);
+        if (!(v & mask))
+            continue;
+        /* A vblank bit not up when read is left alone: if it came up since,
+         * it is a new vblank, and the next call asks about it. */
+        if (!(v & vbl))
+            mask &= ~vbl;
+        else {
+            if (held < 0)
+                held = xbox_VblankAckHeld();
+            if (held)
+                mask &= ~vbl;
+        }
+        /* With software-method traps on, PGRAPH_INTR is write-1-to-clear
+         * and only a trap sets it: its bits are the title's to acknowledge.
+         * (A write here would fault on its read-only page, too.) */
+        if (g_pgraph_trap_on > 0) {
+            if (NV2A_ACK[i].offset == NV2A_ACK_PGRAPH_INTR)
+                continue;
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
-                mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
-            else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
-                mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
+                mask &= ~NV2A_ACK_PMC_INTR_PGRAPH;
         }
         /* Interlocked: the vblank-ack thread and the guest change other
          * bits of the same word meanwhile. */
-        if (xbox_le32((const void *)r) & mask)
+        if (v & mask)
             xbox_atomic_and32(r, ~mask);
     }
 }
@@ -1663,6 +1694,249 @@ static int nv2a_guard_access(uint32_t va, int size, int is_write, uint64_t *val)
 { (void)va; (void)size; (void)is_write; (void)val; return 0; }
 #endif
 
+/* Software-method traps (RECOMP_PGRAPH_TRAP=1).
+ *
+ * D3D marks some pushbuffer points with a NO_OPERATION carrying a value. The
+ * GPU stops there, latches the method and value into PGRAPH_TRAPPED_ADDR and
+ * TRAPPED_DATA_LOW, and raises the graphics interrupt; D3D's handler reads
+ * them back and acknowledges by writing PGRAPH_INTR's bits back, which clears
+ * them. XDK 3925 flips this way: the handler queues the flip and the vblank
+ * DPC shows it and counts it, and Present waits on that count.
+ *
+ * PGRAPH_INTR is write-1-to-clear, and the aperture is plain memory, where
+ * the handler's write-back leaves the bits set: its DPC re-reads them and runs
+ * the same trap again. So with traps on, the PGRAPH page is read-only and a
+ * write to it single-steps, like the AC'97 page; a write to PGRAPH_INTR clears
+ * the bits it wrote. When none are left, PMC_INTR_0's PGRAPH bit drops and
+ * the waiting GPU thread goes on. Reads run at full speed. */
+#define PGRAPH_PAGE            0x400000u
+#define PGRAPH_INTR_OFF        0x100u
+#define PGRAPH_NSOURCE_OFF     0x108u
+#define PGRAPH_INTR_EN_OFF     0x140u
+#define PGRAPH_FIFO_OFF        0x720u
+#define PGRAPH_TRAPPED_ADDR    0x704u
+#define PGRAPH_TRAPPED_DATA    0x708u
+#define PGRAPH_INTR_NOTIFY     (1u << 0)
+#define PGRAPH_INTR_ERROR      (1u << 20)
+#define PGRAPH_NSOURCE_NOTIFY  (1u << 0)
+#define PMC_INTR_PGRAPH        (1u << 12)
+
+#if defined(_WIN32)
+static char *g_pgraph_page;
+static CRITICAL_SECTION g_pgraph_cs;          /* the page's open window */
+static HANDLE g_pgraph_acked;
+static RECOMP_TLS int s_pg_stepping;
+static RECOMP_TLS uint32_t s_pg_intr_before;
+static RECOMP_TLS int s_pg_intr_write;
+static volatile LONG g_pgraph_fifo_gate;      /* the FIFO was open at the raise */
+
+#define PG_REG(off) (*(volatile uint32_t *)(g_pgraph_page + (off)))
+
+/* The trap is over once PGRAPH_INTR is empty and the title has let the FIFO
+ * into PGRAPH again. Its handler closes NV_PGRAPH_FIFO for the whole
+ * service and reads what the pushbuffer left in the registers after the
+ * acknowledgement: a walker resumed at the acknowledgement overwrites them
+ * with the next frame's. Read under the page's lock: while a write steps,
+ * PGRAPH_INTR holds the value written, not what it leaves. */
+static int pgraph_trap_over(void)
+{
+    int over;
+
+    EnterCriticalSection(&g_pgraph_cs);
+    over = !PG_REG(PGRAPH_INTR_OFF)
+           && (!g_pgraph_fifo_gate || (PG_REG(PGRAPH_FIFO_OFF) & 1));
+    LeaveCriticalSection(&g_pgraph_cs);
+    return over;
+}
+
+/* PGRAPH_INTR has just changed to v: PMC_INTR_0 follows. */
+static void pgraph_intr_settled(uint32_t v)
+{
+    volatile LONG *pmc = (volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PMC_INTR_0);
+
+    if (!v)
+        InterlockedAnd(pmc, (LONG)~PMC_INTR_PGRAPH);
+}
+
+static LONG CALLBACK pgraph_write_veh(PEXCEPTION_POINTERS ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    DWORD old;
+
+    if (code == EXCEPTION_SINGLE_STEP && s_pg_stepping) {
+        s_pg_stepping = 0;
+        if (s_pg_intr_write) {
+            /* What the write left is what it wrote: those bits clear. */
+            uint32_t v = s_pg_intr_before & ~PG_REG(PGRAPH_INTR_OFF);
+            PG_REG(PGRAPH_INTR_OFF) = v;
+            pgraph_intr_settled(v);
+        }
+        if (pgraph_trap_over())
+            SetEvent(g_pgraph_acked);
+        VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+        LeaveCriticalSection(&g_pgraph_cs);
+        ep->ContextRecord->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION
+            && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
+        uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+        uintptr_t base = (uintptr_t)g_pgraph_page;
+
+        if (fault < base || fault >= base + 0x1000)
+            return EXCEPTION_CONTINUE_SEARCH;
+        /* Held until the step: one write at a time, and none beside the
+         * GPU thread's raise. */
+        EnterCriticalSection(&g_pgraph_cs);
+        if (!VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old)) {
+            LeaveCriticalSection(&g_pgraph_cs);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        s_pg_intr_write = fault + 4 > base + PGRAPH_INTR_OFF
+                          && fault < base + PGRAPH_INTR_OFF + 4;
+        s_pg_intr_before = PG_REG(PGRAPH_INTR_OFF);
+        s_pg_stepping = 1;
+        ep->ContextRecord->EFlags |= 0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void pgraph_trap_init(void)
+{
+    const char *e = getenv("RECOMP_PGRAPH_TRAP");
+    DWORD old;
+    LONG on = 0;
+
+    if (e && *e == '1' && g_nv2a_memory) {
+        g_pgraph_page = (char *)g_nv2a_memory + PGRAPH_PAGE;
+        InitializeCriticalSection(&g_pgraph_cs);
+        g_pgraph_acked = CreateEventW(NULL, FALSE, FALSE, NULL);
+        /* First, before the title's crash reporter, as for AC'97. */
+        if (g_pgraph_acked && AddVectoredExceptionHandler(1, pgraph_write_veh)
+                && VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old))
+            on = 1;
+        fprintf(stderr, "  [GPU] software-method traps %s\n",
+                on ? "on (PGRAPH_INTR write-1-to-clear)" : "could not be armed");
+        fflush(stderr);
+    }
+    InterlockedExchange(&g_pgraph_trap_on, on);
+}
+
+int xbox_Nv2aPgraphTrapOn(void)
+{
+    if (g_pgraph_trap_on < 0)
+        pgraph_trap_init();
+    return g_pgraph_trap_on > 0;
+}
+
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{
+    static int said;
+    uint32_t en, bit;
+    DWORD old;
+
+    if (!xbox_Nv2aPgraphTrapOn())
+        return 0;
+    en = PG_REG(PGRAPH_INTR_EN_OFF);
+    bit = (en & PGRAPH_INTR_NOTIFY) ? PGRAPH_INTR_NOTIFY
+        : (en & PGRAPH_INTR_ERROR) ? PGRAPH_INTR_ERROR : 0;
+    if (said < 3) {
+        said++;
+        fprintf(stderr, "  [GPU] trap %08X data %08X: PGRAPH_INTR_EN %08X%s\n",
+                trapped_addr, data, en, bit ? "" : ", not raised");
+        fflush(stderr);
+    }
+    if (!bit)
+        return 0;
+    EnterCriticalSection(&g_pgraph_cs);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old);
+    PG_REG(PGRAPH_TRAPPED_ADDR) = trapped_addr;
+    PG_REG(PGRAPH_TRAPPED_DATA) = data;
+    PG_REG(PGRAPH_NSOURCE_OFF) = PGRAPH_NSOURCE_NOTIFY;
+    InterlockedExchange(&g_pgraph_fifo_gate, PG_REG(PGRAPH_FIFO_OFF) & 1);
+    PG_REG(PGRAPH_INTR_OFF) |= bit;
+    ResetEvent(g_pgraph_acked);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+    LeaveCriticalSection(&g_pgraph_cs);
+    InterlockedOr((volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PMC_INTR_0),
+                  (LONG)PMC_INTR_PGRAPH);
+    return 1;
+}
+
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
+{
+    static volatile LONG giveups;
+    uint32_t waited;
+    DWORD old;
+    static int spin = -1;
+
+    if (spin < 0) {
+        const char *e = getenv("RECOMP_TRAP_SPIN");
+        spin = !(e && !strcmp(e, "0"));
+    }
+    /* The title's handler can KickOff before it acknowledges, spinning on
+     * the PFB flush that only this thread clears: answered once per 2 ms
+     * wait, every trap cost milliseconds. So poll, and answer the flush as
+     * it appears. RECOMP_TRAP_SPIN=0: the 2 ms waits. */
+    if (spin) {
+        volatile LONG *flush = (volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PFB_FLUSH);
+        uint64_t start = xbox_HostNowNs(), raised = 0, now;
+
+        for (;;) {
+            if (pgraph_trap_over()
+                    || WaitForSingleObject(g_pgraph_acked, 0) == WAIT_OBJECT_0)
+                return 1;
+            if (*flush & (LONG)NV2A_ACK[0].busy_mask)
+                InterlockedAnd(flush, ~(LONG)NV2A_ACK[0].busy_mask);
+            now = xbox_HostNowNs();
+            if (now - start >= (uint64_t)timeout_ms * 1000000u)
+                break;
+            /* Asked again every 2 ms, as below. */
+            if (!raised || now - raised >= 2000000u) {
+                nv2a_ack_busy_bits(0);
+                xbox_Nv2aRaiseGpuIrq();
+                raised = now;
+            }
+            YieldProcessor();
+        }
+    }
+
+    /* Asked again every 2 ms: a raise that found the ISR masked stays
+     * latched for the DPC, which may have finished its pass just before. */
+    for (waited = spin ? timeout_ms : 0; waited < timeout_ms; waited += 2) {
+        if (pgraph_trap_over())
+            return 1;
+        /* This is the walker's thread, which answers D3D's kickoffs
+         * between commands; a title kicking off meanwhile waits on it. */
+        nv2a_ack_busy_bits(0);
+        xbox_Nv2aRaiseGpuIrq();
+        if (WaitForSingleObject(g_pgraph_acked, 2) == WAIT_OBJECT_0)
+            return 1;
+    }
+    EnterCriticalSection(&g_pgraph_cs);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old);
+    PG_REG(PGRAPH_INTR_OFF) = 0;
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+    LeaveCriticalSection(&g_pgraph_cs);
+    pgraph_intr_settled(0);
+    if (InterlockedIncrement(&giveups) <= 3) {
+        fprintf(stderr, "  [GPU] trap not serviced in %u ms; cleared\n",
+                timeout_ms);
+        fflush(stderr);
+    }
+    return 0;
+}
+#else
+int xbox_Nv2aPgraphTrapOn(void) { g_pgraph_trap_on = 0; return 0; }
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{
+    (void)trapped_addr; (void)data;
+    return 0;
+}
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+#endif
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
@@ -1820,23 +2094,22 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         /* The segment scan, the default: the bytes between
                          * the previous PUT and this one. The pushbuffer is a
                          * ring, so PUT coming back below where it was is a
-                         * wrap, not a rewind; the ring's bounds are learned
-                         * from the lowest and highest PUT seen. */
-                        static uint32_t put_lo, put_hi;
+                         * wrap, not a rewind: the scan follows the JUMP the
+                         * title left at the wrap. Without one, the ring is
+                         * taken to start at the lowest PUT seen. */
+                        static uint32_t put_lo;
+                        extern int nv2a_pb_scan_wrap(uint32_t, uint32_t);
                         if (!put_lo || put < put_lo) put_lo = put;
-                        if (put > put_hi) put_hi = put;
                         if (last_put && put > last_put) {
                             nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
                                                  XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
-                        } else if (last_put && put < last_put) {
-                            if (put_hi > last_put)
-                                nv2a_pb_scan_segment(
-                                    XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
-                                    XBOX_CONTIG_BASE | (put_hi   & 0x0FFFFFFFu));
-                            if (put > put_lo)
-                                nv2a_pb_scan_segment(
-                                    XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
-                                    XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
+                        } else if (last_put && put < last_put
+                                   && !nv2a_pb_scan_wrap(
+                                          XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
+                                          XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu))
+                                   && put > put_lo) {
+                            nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
+                                                 XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
                         }
                     }
                     /* Periodic, because what the title submits at init is not
@@ -4511,6 +4784,12 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
 static int g_thread_stacks_used = 0;
 
+void xbox_ThreadStackCounts(int *live, int *cap)
+{
+    *live = g_thread_stacks_used;
+    *cap = XBOX_MAX_THREAD_STACKS;
+}
+
 /* A TIB and TLS block for a newly spawned guest thread.
  *
  * A TIB is per-thread on the console and was per-process here: one address,
@@ -4546,7 +4825,7 @@ uint32_t xbox_AllocThreadTib(void)
     thread_data = block + total;
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
-     * in are inherited, then the two that must not be. */
+     * in are inherited, then the three that must not be. */
     memcpy(TIB_VA(tib), TIB_VA(g_xbox_tib_main), tib_size);
     memcpy(TIB_VA(block), TIB_VA(g_tls_template_va), total);
     memset(TIB_VA(thread_data), 0, g_tls_thread_size);
@@ -4555,6 +4834,10 @@ uint32_t xbox_AllocThreadTib(void)
     xbox_st_le32((void *)(TIB_VA(tib + 0x1C)), tib);           /* KPCR.SelfPcr     */
     xbox_st_le32((void *)(TIB_VA(block)), thread_data);   /* slot 0           */
     xbox_st_le32((void *)(TIB_VA(tib + 0x04)), block + total); /* fs:[4], see above*/
+    /* KPCR.Irql is this thread's level, not the main thread's at the copy:
+     * it is only rewritten when the level changes, so a thread that never
+     * raises kept a raised level and CRT checks at fs:[0x24] bug-checked. */
+    *(uint8_t  *)TIB_VA(tib + 0x24) = (uint8_t)xbox_IrqlCurrent();
 
     return tib;
     #undef TIB_VA

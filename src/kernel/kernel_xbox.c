@@ -418,6 +418,11 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(
 ULONG __stdcall xbox_PhyGetLinkState(BOOLEAN Verify)
 {
     (void)Verify;
+    /* RECOMP_ETH_LINK=0: no cable. With a link and no NIC model behind it,
+     * XNet's DHCP waits out its timeouts. */
+    const char *e = getenv("RECOMP_ETH_LINK");
+    if (e && e[0] == '0')
+        return 0;
     /* Link up, 100 Mbit, full duplex: XNET_ETHERNET_LINK_ACTIVE (1) |
      * 100MBPS (2) | FULL_DUPLEX (8), what the NIC model's PHY reports. */
     return 0x0B;
