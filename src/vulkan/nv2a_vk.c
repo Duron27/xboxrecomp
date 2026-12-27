@@ -112,6 +112,7 @@ typedef struct {
      * own frame back): a GPU copy of the surface, remade when drawn since.
      * `ver` counts draws and clears into the surface. */
     uint32_t ver, copy_ver, copy_w, copy_h;
+    uint64_t wrote;             /* V.zclock when last drawn, cleared or copied into */
     VkImage copy_img;
     VkDeviceMemory copy_mem;
     VkImageView copy_view, copy_view_x;   /* x: alpha reads 1 (X8R8G8B8) */
@@ -182,6 +183,7 @@ typedef struct {
      * depth aspect only, made again when `ver` (draws that write depth, and
      * depth clears) has moved since. */
     uint32_t ver, copy_ver, copy_w, copy_h;
+    uint64_t wrote;             /* V.zclock when depth was last written */
     VkImage copy_img;
     VkDeviceMemory copy_mem;
     VkImageView copy_view;
@@ -2958,7 +2960,7 @@ static int pack_init(void)
 static VkImageView zsurf_as_color(const Nv2aTexture *t)
 {
     ZSurf *z;
-    int i, fmt = (int)t->color;
+    int i, k, fmt = (int)t->color;
 
     if (fmt != 0x12 && fmt != 0x1E && fmt != 0x3F && fmt != 0x40 && fmt != 0x41)
         return VK_NULL_HANDLE;
@@ -2968,6 +2970,13 @@ static VkImageView zsurf_as_color(const Nv2aTexture *t)
             break;
     if (i == V.nzsurfs || !V.zsurfs[i].ver || t->pitch != V.zsurfs[i].w * 4u)
         return VK_NULL_HANDLE;
+    /* The memory may since have been a colour target: it holds what was
+     * written last. (Halo 2's loading screen copies the frame over its menus'
+     * depth buffer to blur it, and read back depth: a yellow-green screen.) */
+    for (k = 0; k < V.nsurfs; k++)
+        if ((V.surfs[k].va & 0x0FFFFFFFu) == (t->offset & 0x0FFFFFFFu)
+            && V.surfs[k].bpp == 4 && V.surfs[k].wrote > V.zsurfs[i].wrote)
+            return VK_NULL_HANDLE;
     if (!pack_init())
         return VK_NULL_HANDLE;
     i = zsurf_copy(t);
@@ -4037,10 +4046,12 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
         n++;
         s->dirty = 1;
         s->ver++;
+        s->wrote = ++V.zclock;
     }
     if (zi >= 0 && (flags & 3)) {
         float z;
         V.zsurfs[zi].ver++;
+        V.zsurfs[zi].wrote = ++V.zclock;
         z = ns->zeta_format == 1 ? (float)(zstencil & 0xFFFF)
                                        : (float)(zstencil >> 8);
         ca[n].aspectMask = ((flags & 1) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0)
@@ -5561,11 +5572,14 @@ have_set:
         }
     }
     s_dt_rec += vt_now() - td_;
-    if (zi >= 0 && rs->depth_test_enable && rs->depth_write)
+    if (zi >= 0 && rs->depth_test_enable && rs->depth_write) {
         V.zsurfs[zi].ver++;
+        V.zsurfs[zi].wrote = ++V.zclock;
+    }
     if (pk.color_mask) {
         V.surfs[si].dirty = 1;
         V.surfs[si].ver++;
+        V.surfs[si].wrote = ++V.zclock;
     }
     V.draws++;
     V.tris += b->count / 3;
@@ -5847,6 +5861,7 @@ static int vk_blit(uint32_t src_va, uint32_t src_pitch, uint32_t sx, uint32_t sy
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     d->dirty = 1;
     d->ver++;
+    d->wrote = ++V.zclock;
     return 1;
 }
 
