@@ -3992,6 +3992,108 @@ static int target(const Nv2aSurface *ns, const Nv2aRenderState *rs,
     return 1;
 }
 
+/* Clear only some of the colour channels (mask: VkColorComponentFlags).
+ * vkCmdClearAttachments always writes all four, so this is a draw over the
+ * area. A title that resets just the alpha of the frame it has drawn lost the
+ * whole picture before. 0 when it can't be done here. */
+static int clear_channels(const Surf *s, int has_depth, VkRenderPass rp, uint32_t mask,
+                          const float *color, const VkRect2D *area)
+{
+    static const char *const vs_src =
+        "#version 450\n"
+        "void main() {\n"
+        "    float x = gl_VertexIndex == 1 ? 3.0 : -1.0;\n"
+        "    float y = gl_VertexIndex == 2 ? 3.0 : -1.0;\n"
+        "    gl_Position = vec4(x, y, 0.0, 1.0);\n"
+        "}\n";
+    static const char *const fs_src =
+        "#version 450\n"
+        "layout(push_constant) uniform P { vec4 color; } p;\n"
+        "layout(location = 0) out vec4 col;\n"
+        "void main() { col = p.color; }\n";
+    static VkPipelineLayout layout;
+    static VkShaderModule vs, fs;
+    static VkPipeline pipes[3][2][16];
+    static int failed;
+    int fi = fmt_index(s->fmtcode, s->bpp);
+    VkPipeline *p;
+    VkViewport vp = { 0.0f, 0.0f, (float)(s->w * s->sc), (float)(s->h * s->sc), 0.0f, 1.0f };
+
+    if (failed || fi < 0)
+        return 0;
+    if (!layout) {
+        VkPushConstantRange pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 };
+        VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pcr;
+        vs = make_module(vs_src, 0);
+        fs = make_module(fs_src, 1);
+        if (!vs || !fs || vkCreatePipelineLayout(V.dev, &pli, NULL, &layout) != VK_SUCCESS) {
+            failed = 1;
+            return 0;
+        }
+    }
+    p = &pipes[fi][has_depth != 0][mask & 15];
+    if (!*p) {
+        VkPipelineShaderStageCreateInfo st[2];
+        VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+        VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+        VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+        VkPipelineRasterizationStateCreateInfo ra = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+        VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+        VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+        VkPipelineColorBlendAttachmentState cba;
+        VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+        VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+        VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+        VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+
+        memset(st, 0, sizeof st);
+        st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vs;
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fs;
+        st[0].pName = st[1].pName = "main";
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        vps.viewportCount = vps.scissorCount = 1;
+        ra.polygonMode = VK_POLYGON_MODE_FILL;
+        ra.cullMode = VK_CULL_MODE_NONE;
+        ra.lineWidth = 1.0f;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        memset(&cba, 0, sizeof cba);
+        cba.colorWriteMask = mask;
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cba;
+        dy.dynamicStateCount = 2;
+        dy.pDynamicStates = dyn;
+        gp.stageCount = 2;
+        gp.pStages = st;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vps;
+        gp.pRasterizationState = &ra;
+        gp.pMultisampleState = &ms;
+        gp.pDepthStencilState = has_depth ? &ds : NULL;
+        gp.pColorBlendState = &cb;
+        gp.pDynamicState = &dy;
+        gp.layout = layout;
+        gp.renderPass = rp;
+        if (vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &gp, NULL, p) != VK_SUCCESS) {
+            *p = VK_NULL_HANDLE;
+            failed = 1;
+            return 0;
+        }
+    }
+    vkCmdBindPipeline(V.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, *p);
+    vkCmdSetViewport(V.cmd, 0, 1, &vp);
+    vkCmdSetScissor(V.cmd, 0, 1, area);
+    vkCmdPushConstants(V.cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, color);
+    vkCmdDraw(V.cmd, 3, 1, 0, 0);
+    BIND_GEN_BUMP();
+    return 1;
+}
+
 static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
                      uint32_t flags, uint32_t argb, uint32_t zstencil)
 {
@@ -4002,6 +4104,8 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
     uint32_t n = 0, x1, y1;
     Surf *s;
 
+    if (ns->clear_x0 >= ns->clear_x1 || ns->clear_y0 >= ns->clear_y1)
+        return;
     {
         static int lg = -1;
         if (lg < 0) lg = getenv("RECOMP_VK_CLEAR_LOG") != NULL;
@@ -4015,6 +4119,16 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
     s = &V.surfs[si];
     if (!begin_pass(si, zi, &rp))
         return;
+    x1 = ns->clear_x1 < s->w ? ns->clear_x1 : s->w;
+    y1 = ns->clear_y1 < s->h ? ns->clear_y1 : s->h;
+    if (ns->clear_x0 >= x1 || ns->clear_y0 >= y1)
+        return;
+    cr.rect.offset.x = (int32_t)(ns->clear_x0 * s->sc);
+    cr.rect.offset.y = (int32_t)(ns->clear_y0 * s->sc);
+    cr.rect.extent.width = (x1 - ns->clear_x0) * s->sc;
+    cr.rect.extent.height = (y1 - ns->clear_y0) * s->sc;
+    cr.baseArrayLayer = 0;
+    cr.layerCount = 1;
     if (flags & 0xF0) {
         ca[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         ca[n].colorAttachment = 0;
@@ -4043,7 +4157,15 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
             cv[3] = (float)(argb >> 24) / 255.0f;
             break;
         }
-        n++;
+        /* CLEAR_SURFACE picks the channels: red 0x10, green 0x20, blue 0x40,
+         * alpha 0x80. */
+        if ((flags & 0xF0) == 0xF0
+         || !clear_channels(s, zi >= 0, rp,
+                            ((flags & 0x10) ? VK_COLOR_COMPONENT_R_BIT : 0)
+                            | ((flags & 0x20) ? VK_COLOR_COMPONENT_G_BIT : 0)
+                            | ((flags & 0x40) ? VK_COLOR_COMPONENT_B_BIT : 0)
+                            | ((flags & 0x80) ? VK_COLOR_COMPONENT_A_BIT : 0), cv, &cr.rect))
+            n++;
         s->dirty = 1;
         s->ver++;
         s->wrote = ++V.zclock;
@@ -4071,18 +4193,6 @@ static void vk_clear(const Nv2aSurface *ns, const Nv2aRenderState *rs,
     }
     if (!n)
         return;
-    x1 = ns->clip_x + ns->width;
-    y1 = ns->clip_y + ns->height;
-    if (x1 > s->w) x1 = s->w;
-    if (y1 > s->h) y1 = s->h;
-    if (ns->clip_x >= x1 || ns->clip_y >= y1)
-        return;
-    cr.rect.offset.x = (int32_t)(ns->clip_x * s->sc);
-    cr.rect.offset.y = (int32_t)(ns->clip_y * s->sc);
-    cr.rect.extent.width = (x1 - ns->clip_x) * s->sc;
-    cr.rect.extent.height = (y1 - ns->clip_y) * s->sc;
-    cr.baseArrayLayer = 0;
-    cr.layerCount = 1;
     vkCmdClearAttachments(V.cmd, n, ca, 1, &cr);
     BIND_GEN_BUMP();
 }

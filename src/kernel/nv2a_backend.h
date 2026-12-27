@@ -50,6 +50,9 @@ typedef struct {
     /* SURFACE_FORMAT type (bits 8-11) 2: the pixels are in guest memory in
      * the swizzled (Morton) order a swizzled texture reads, not rows. */
     uint32_t swizzled;
+    /* The area a clear covers, real pixels, x1/y1 past the end. Filled for
+     * clear() only. */
+    uint32_t clear_x0, clear_y0, clear_x1, clear_y1;
 } Nv2aSurface;
 
 /* A texture as the title programmed it. uv in Nv2aVertex are in texels. */

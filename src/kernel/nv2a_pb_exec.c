@@ -969,6 +969,23 @@ static void current_surface(Nv2aSurface *out)
     out->zeta_format     = (s_gpu.format >> 4) & 0xF;
     out->color_format    = s_gpu.format & 0xF;
     out->swizzled        = ((s_gpu.format >> 8) & 0xF) == 2;
+    out->clear_x0 = out->clear_y0 = out->clear_x1 = out->clear_y1 = 0;
+}
+
+/* The area CLEAR_SURFACE covers: SET_CLEAR_RECT (inclusive, logical pixels),
+ * or the surface clip until a title has sent one. */
+static void surface_clear_area(Nv2aSurface *out)
+{
+    out->clear_x0 = out->clip_x;
+    out->clear_y0 = out->clip_y;
+    out->clear_x1 = out->clip_x + out->width;
+    out->clear_y1 = out->clip_y + out->height;
+    if ((s_gpu.clear_rect_set & 3) != 3)
+        return;
+    out->clear_x0 = (s_gpu.clear_rect_h & 0xFFFF) * out->aa_sx;
+    out->clear_x1 = ((s_gpu.clear_rect_h >> 16) + 1) * out->aa_sx;
+    out->clear_y0 = (s_gpu.clear_rect_v & 0xFFFF) * out->aa_sy;
+    out->clear_y1 = ((s_gpu.clear_rect_v >> 16) + 1) * out->aa_sy;
 }
 
 /* Render state in the NV2A's own values, gathered from what the executor
@@ -1539,6 +1556,7 @@ static void clear_surface(uint32_t param)
         if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
             return;
         current_surface(&surf);
+        surface_clear_area(&surf);
         current_render_state(&rs);
         s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
                          s_gpu.zstencil_clear);
