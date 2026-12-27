@@ -391,7 +391,8 @@ typedef struct w32_object {
     int             priority;
     PAPCFUNC        apc_func[W32_MAX_APC];
     ULONG_PTR       apc_data[W32_MAX_APC];
-    int             apc_count;
+    int             apc_count;     /* atomic: a waiter reads it unlocked */
+    struct w32_object *apc_wait;      /* what it waits for alertably (s_apc_lock) */
 
     /* timer-queue timer */
     int             timer_cancel;
@@ -800,6 +801,26 @@ static void deadline_from_ms(DWORD ms, struct timespec *ts)
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
 }
 
+/* An alertable wait ends as soon as an APC is queued. The waiter publishes the
+ * object it is about to wait on under this lock, and QueueUserAPC wakes it
+ * there; a sleeper publishes its own thread object. Taken before an object's
+ * lock, never while holding one. */
+static pthread_mutex_t s_apc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void apc_wait_on(w32_object *o)
+{
+    if (!t_self_obj)
+        return;
+    pthread_mutex_lock(&s_apc_lock);
+    t_self_obj->apc_wait = o;
+    pthread_mutex_unlock(&s_apc_lock);
+}
+
+static int apcs_pending(void)
+{
+    return t_self_obj && __atomic_load_n(&t_self_obj->apc_count, __ATOMIC_ACQUIRE) > 0;
+}
+
 /* Run any pending user-APCs for the calling thread. Returns count run. */
 static int drain_apcs(void)
 {
@@ -812,7 +833,7 @@ static int drain_apcs(void)
         ULONG_PTR d = o->apc_data[0];
         memmove(o->apc_func, o->apc_func + 1, sizeof(PAPCFUNC) * (o->apc_count - 1));
         memmove(o->apc_data, o->apc_data + 1, sizeof(ULONG_PTR) * (o->apc_count - 1));
-        o->apc_count--;
+        __atomic_sub_fetch(&o->apc_count, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&o->lock);
         f(d);
         run++;
@@ -842,9 +863,10 @@ static int waitable_due(w32_object *o)
 
 /*
  * Wait on a single object. The object lock must NOT be held.
- * Returns WAIT_OBJECT_0 / WAIT_TIMEOUT.
+ * Returns WAIT_OBJECT_0 / WAIT_TIMEOUT, or, alertable, WAIT_IO_COMPLETION with
+ * the thread's APCs still to run.
  */
-static DWORD wait_single(w32_object *o, DWORD ms)
+static DWORD wait_single(w32_object *o, DWORD ms, int alertable)
 {
     struct timespec ts;
     int timed = (ms != INFINITE);
@@ -866,6 +888,7 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         default:       ready = 1; break;
         }
         if (ready) break;
+        if (alertable && apcs_pending()) { result = WAIT_IO_COMPLETION; break; }
 
         /* An armed timer has its own deadline. Waiting on the caller's alone
          * would sleep straight past the due time, so take whichever comes
@@ -919,13 +942,26 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
         return WAIT_OBJECT_0;
     w32_object *o = obj_from_handle(h);
     if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-    return wait_single(o, ms);
+    return wait_single(o, ms, 0);
 }
 
 DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
 {
     if (alertable && drain_apcs() > 0)
         return WAIT_IO_COMPLETION;
+    if (alertable && ms && t_self_obj && h
+            && h != PSEUDO_CURRENT_THREAD && h != PSEUDO_CURRENT_PROCESS) {
+        w32_object *o = obj_from_handle(h);
+        if (o) {
+            DWORD r;
+            apc_wait_on(o);
+            r = wait_single(o, ms, 1);
+            apc_wait_on(NULL);
+            if (r == WAIT_IO_COMPLETION)
+                drain_apcs();
+            return r;
+        }
+    }
     return WaitForSingleObject(h, ms);
 }
 
@@ -1563,10 +1599,21 @@ DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
     if (o->apc_count < W32_MAX_APC) {
         o->apc_func[o->apc_count] = func;
         o->apc_data[o->apc_count] = data;
-        o->apc_count++;
+        __atomic_add_fetch(&o->apc_count, 1, __ATOMIC_ACQ_REL);
         ok = 1;
     }
     pthread_mutex_unlock(&o->lock);
+    if (ok) {
+        /* The waiter tests the count under the awaited object's lock, so the
+         * broadcast below cannot fall between its test and its sleep. */
+        pthread_mutex_lock(&s_apc_lock);
+        if (o->apc_wait) {
+            pthread_mutex_lock(&o->apc_wait->lock);
+            pthread_cond_broadcast(&o->apc_wait->cond);
+            pthread_mutex_unlock(&o->apc_wait->lock);
+        }
+        pthread_mutex_unlock(&s_apc_lock);
+    }
     return ok;
 }
 
@@ -1585,7 +1632,17 @@ DWORD SleepEx(DWORD ms, BOOL alertable)
 {
     if (alertable && drain_apcs() > 0)
         return WAIT_IO_COMPLETION;
-    Sleep(ms);
+    if (alertable && ms && t_self_obj) {
+        /* A running thread's own object is never signalled: only the timeout
+         * or an APC ends this. */
+        DWORD r;
+        apc_wait_on(t_self_obj);
+        r = wait_single(t_self_obj, ms, 1);
+        apc_wait_on(NULL);
+        if (r != WAIT_IO_COMPLETION && !apcs_pending())
+            return 0;
+    } else
+        Sleep(ms);
     if (alertable && drain_apcs() > 0)
         return WAIT_IO_COMPLETION;
     return 0;

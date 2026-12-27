@@ -178,6 +178,8 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
 
     if (Interval->QuadPart == 0) {
         /* Zero interval = yield the thread's time slice */
+        if (Alertable && SleepEx(0, TRUE) == WAIT_IO_COMPLETION)
+            return STATUS_ALERTED;
         SwitchToThread();
         return STATUS_SUCCESS;
     }

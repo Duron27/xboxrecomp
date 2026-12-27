@@ -238,6 +238,16 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     unsigned int selected_handle, list;
 
     switch (method) {
+    case NV1BA0_PIO_NOTIFY:
+        /* The front end reached this method: status "done" in the block's
+         * first notifier. DirectSound pauses the voice processor (0x10C),
+         * marks that notifier busy, sends this and polls it for up to 667 us
+         * to know the pause has taken; unanswered, every such call spun for
+         * its whole limit (one title: hundreds of calls, a black screen). */
+        stb_phys(address_space_memory, d->regs[NV_PAPU_FENADDR] + 15,
+                 NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+        break;
+
     case NV1BA0_PIO_VOICE_LOCK:
         voice_lock(d, (uint16_t)d->regs[NV_PAPU_FECV], argument & 1);
         break;

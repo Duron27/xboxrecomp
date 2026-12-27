@@ -566,6 +566,7 @@ static RECOMP_TLS int g_io_apc_count = 0;
 void xbox_SetDeferredIoApc(int on) { g_defer_io_apc = on; }
 
 static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode);
+static void bridge_wait_apc_status(void);
 
 struct bridge_thread_start {
     recomp_func_t fn;
@@ -2777,6 +2778,7 @@ static void bridge_KeWaitForSingleObject(void)
             g_eax = (uint32_t)xbox_KeWaitForSingleObject(
                 ge, wait_reason, wait_mode,
                 (BOOLEAN)alertable, bridge_li_in(timeout_ptr, &(LARGE_INTEGER){0}));
+            bridge_wait_apc_status();
             if (g_eax == 0 && type == 1)               /* synchronization: consumed */
                 xbox_wr32(object + 4, 0);
             return;
@@ -2792,6 +2794,7 @@ static void bridge_KeWaitForSingleObject(void)
     g_eax = (uint32_t)xbox_KeWaitForSingleObject(
         h, wait_reason, wait_mode,
         (BOOLEAN)alertable, bridge_li_in(timeout_ptr, &(LARGE_INTEGER){0}));
+    bridge_wait_apc_status();
 }
 
 /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
@@ -2811,6 +2814,7 @@ static void bridge_NtWaitForSingleObject(void)
         return;
     g_eax = (uint32_t)xbox_NtWaitForSingleObject(
         handle, (BOOLEAN)alertable, bridge_li_in(timeout_ptr, &(LARGE_INTEGER){0}));
+    bridge_wait_apc_status();
 }
 
 /* ── NtClearEvent (ordinal 186) ──────────────────────────── */
@@ -2876,6 +2880,7 @@ static void bridge_NtWaitForSingleObjectEx(void)
     g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
         handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
         bridge_li_in(timeout_ptr, &(LARGE_INTEGER){0}));
+    bridge_wait_apc_status();
 }
 
 /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
@@ -2949,6 +2954,7 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
     g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
         count, handles, wait_type, (BOOLEAN)alertable,
         bridge_li_in(timeout_ptr, &(LARGE_INTEGER){0}));
+    bridge_wait_apc_status();
 }
 
 /*
@@ -3059,6 +3065,7 @@ static void bridge_KeDelayExecutionThread(void)
     g_eax = (uint32_t)xbox_KeDelayExecutionThread(
         (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
         bridge_li_in(interval_ptr, &(LARGE_INTEGER){0}));
+    bridge_wait_apc_status();
 }
 
 /* ── KeBugCheck (ordinal 95) / KeBugCheckEx (96) ─────────── */
@@ -5643,8 +5650,8 @@ static void bridge_NtOpenFile(void)
  */
 recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 
-static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
-                            uint32_t iostatus)
+static void deliver_apc3(uint32_t apc_routine, uint32_t apc_context,
+                         uint32_t iostatus, uint32_t arg2)
 {
     /* The APC can be game code or a kernel export. One title's XAPI passes the
      * latter -- 0xFE0000FC, one of our own synthetic thunk VAs -- so the recomp
@@ -5664,7 +5671,7 @@ static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
          * stack address in its caller's esi. */
         CallbackRegs saved;
         callback_regs_save(&saved);
-        g_esp -= 4; xbox_wr32(g_esp, 0);
+        g_esp -= 4; xbox_wr32(g_esp, arg2);
         g_esp -= 4; xbox_wr32(g_esp, iostatus);
         g_esp -= 4; xbox_wr32(g_esp, apc_context);
         g_esp -= 4; xbox_wr32(g_esp, 0);   /* dummy return address */
@@ -5680,10 +5687,40 @@ static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
         if (apc_routine >= KERNEL_VA_BASE && apc_routine < KERNEL_VA_END) {
             ord = g_slot_ordinals[(apc_routine - KERNEL_VA_BASE) / 4];
         }
-        fprintf(stderr, "  [KERNEL] file I/O APC 0x%08X unresolved"
+        fprintf(stderr, "  [KERNEL] APC 0x%08X unresolved"
                 " (kernel ordinal %u)\n", apc_routine, ord);
         fflush(stderr);
     }
+}
+
+static void deliver_one_apc(uint32_t apc_routine, uint32_t apc_context,
+                            uint32_t iostatus)
+{
+    deliver_apc3(apc_routine, apc_context, iostatus, 0);
+}
+
+/* An APC one guest thread queued to another (NtQueueApcThread). The host's own
+ * user APC carries it, so it runs on the target inside its alertable wait and
+ * ends that wait. */
+typedef struct { uint32_t routine, ctx, arg1, arg2; } GuestApc;
+static RECOMP_TLS int g_guest_apc_ran;
+
+static VOID CALLBACK guest_apc_thunk(ULONG_PTR data)
+{
+    GuestApc a = *(GuestApc *)data;
+
+    free((void *)data);
+    deliver_apc3(a.routine, a.ctx, a.arg1, a.arg2);
+    g_guest_apc_ran = 1;                /* after: the routine may wait, too */
+}
+
+/* After an alertable wait: STATUS_USER_APC when a guest APC ended it. The host
+ * wait says "alerted", which the XAPI wrappers answer by waiting again. */
+static void bridge_wait_apc_status(void)
+{
+    if (g_guest_apc_ran && g_eax == (uint32_t)STATUS_ALERTED)
+        g_eax = 0x000000C0u;             /* STATUS_USER_APC */
+    g_guest_apc_ran = 0;
 }
 
 /* Per-thread pending-APC ring. An APC is delivered on the thread that issued
@@ -7475,6 +7512,7 @@ static void bridge_KeWaitForMultipleObjects(void)
         STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
         (BOOLEAN)alertable, bridge_li_in(timeout_va, &(LARGE_INTEGER){0}),
         XBOX_TO_NATIVE(STACK_ARG(7)));
+    bridge_wait_apc_status();
 
     /* Only a successful wait consumes synchronization events. WaitAny's
      * result selects one member; WaitAll consumes every signalled member. */
@@ -10597,11 +10635,26 @@ static void bridge_NtProtectVirtualMemory(void)
 /* --- NtQueueApcThread (ordinal 206, 5 args = 20 bytes) --- */
 static void bridge_NtQueueApcThread(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
+    HANDLE thread = bridge_resolve_handle(STACK_ARG(0));
+    GuestApc *a;
+
+    if (!STACK_ARG(1)) {
+        g_eax = 0xC000000Du;             /* STATUS_INVALID_PARAMETER */
+        return;
+    }
+    if (!(a = (GuestApc *)malloc(sizeof *a))) {
+        g_eax = 0xC000009Au;             /* STATUS_INSUFFICIENT_RESOURCES */
+        return;
+    }
+    a->routine = STACK_ARG(1);
+    a->ctx = STACK_ARG(2);
+    a->arg1 = STACK_ARG(3);
+    a->arg2 = STACK_ARG(4);
+    if (!thread || !QueueUserAPC(guest_apc_thunk, thread, (ULONG_PTR)a)) {
+        free(a);
+        g_eax = 0xC0000001u;             /* STATUS_UNSUCCESSFUL */
+        return;
+    }
     g_eax = 0;
 }
 

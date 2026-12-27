@@ -128,6 +128,7 @@
 
 /* audio processor object / front-end messages */
 #define NV1BA0_PIO_FREE                                  0x00000010
+#define NV1BA0_PIO_NOTIFY                                0x00000104
 #define NV1BA0_PIO_SET_ANTECEDENT_VOICE                  0x00000120
 #   define NV1BA0_PIO_SET_ANTECEDENT_VOICE_HANDLE           0x0000FFFF
 #   define NV1BA0_PIO_SET_ANTECEDENT_VOICE_LIST             0x00030000
