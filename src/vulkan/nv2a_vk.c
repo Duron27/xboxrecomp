@@ -211,6 +211,7 @@ typedef struct {
     uint32_t palette;
     uint32_t cube;              /* six layers, a cube view */
     uint32_t epoch;             /* the sync epoch the hash was checked in */
+    uint32_t release;           /* and g_nv2a_release_gen then */
     uint32_t last_used;
 #if defined(__XSDK__)
     uint32_t non_surf_gen;      /* matches V.surf_list_gen when known not to alias any surface */
@@ -3096,6 +3097,26 @@ static void tex_undecodable(const Nv2aTexture *t)
             t->offset, t->width, t->height, c);
 }
 
+/* The checks of this epoch hold until the title is told the GPU is done with
+ * its memory (a semaphore release or D3D's kick marker). It may then rewrite
+ * a texture it has drawn with: Crimson Skies writes every label of a menu into
+ * one texture in turn, and all of them showed the first one's text.
+ * RECOMP_VK_TEX_RECHECK=0: once per epoch only. */
+static uint32_t tex_release_gen(void)
+{
+#if defined(__XSDK__) || defined(__ORBIS__)
+    return 0;           /* the back end runs behind the walker there */
+#else
+    extern uint32_t g_nv2a_release_gen;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_VK_TEX_RECHECK");
+        on = !(e && e[0] == '0');
+    }
+    return on ? g_nv2a_release_gen : 0;
+#endif
+}
+
 static VkImageView get_tex(const Nv2aTexture *t)
 {
     uint32_t bytes, i;
@@ -3153,7 +3174,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
         slot = (slot + 1u) & 4095u;
     }
 #endif
-    if (x && x->epoch == V.epoch) {
+    if (x && x->epoch == V.epoch && x->release == tex_release_gen()) {
         x->last_used = V.epoch;
 #if defined(__XSDK__)
         if (V.surf_list_gen) {
@@ -3181,6 +3202,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
     if (t->palette && nv2a_backend_guest_span_ok(t->palette, 1024))
         h ^= hash_bytes(guest(t->palette), 1024) * 0x9E3779B97F4A7C15ull;
     if (x && x->hash == h) {
+        x->release = tex_release_gen();
         x->epoch = x->last_used = V.epoch;
         return x->view;
     }
@@ -3412,6 +3434,7 @@ static VkImageView get_tex(const Nv2aTexture *t)
                     t->offset, t->width, t->height, t->pitch, t->color, V.epoch);
     }
     x->hash = h;
+    x->release = tex_release_gen();
     x->epoch = x->last_used = V.epoch;
     return x->view;
 }

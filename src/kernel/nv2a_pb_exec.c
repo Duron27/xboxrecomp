@@ -6710,6 +6710,10 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 1;
 }
 
+/* Bumped where the title learns the GPU is done with what it sent: after it,
+ * the title may rewrite a texture it has already drawn with this frame. */
+uint32_t g_nv2a_release_gen;
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
@@ -6719,6 +6723,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         uint32_t va = s_sem_va;
         static uint32_t s_last_va = 1;
 
+        g_nv2a_release_gen++;
         if (!va)
             va = sem_target_from_dma(s_reg[0x01A4 / 4], s_reg[0x1D6C / 4]);
         if (va != s_last_va) {
@@ -6897,6 +6902,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (method == 0x0310 && subch == 5) {
         volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
 
+        g_nv2a_release_gen++;
         if (!r)
             return;
         if (!s_sem_va) {
