@@ -5926,40 +5926,64 @@ static void bridge_RtlUnwind(void)
  * no event, and the caller waits on the handle. Completing every read
  * synchronously answers a different question than the one that was asked.
  *
- * A flat array because a title has a handful of files open at once and a
- * linear scan of sixty-four entries costs less than a hash would.
+ * A flat array, since most titles have a handful of files open at once, but
+ * one that grows: Gun keeps over seventy packs open, and with room for only 64
+ * the later ones were taken for synchronous. Their reads finished inside the
+ * call, its reader thread cleared the event after that, and waited for ever.
  */
-#define BRIDGE_ASYNC_MAX 64
-static uint32_t g_async_handles[BRIDGE_ASYNC_MAX];
+static uint32_t *g_async_handles;
+static unsigned  g_async_count, g_async_cap;
+static SRWLOCK   g_async_lock = SRWLOCK_INIT;
+
+/* Index of token, or -1. Called with the lock held. */
+static int bridge_async_find(uint32_t token)
+{
+    unsigned i;
+    for (i = 0; i < g_async_count; i++)
+        if (g_async_handles[i] == token)
+            return (int)i;
+    return -1;
+}
 
 static void bridge_note_async_handle(uint32_t token)
 {
-    int i;
     if (!token)
         return;
-    for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (g_async_handles[i] == token)
-            return;
-    for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (!g_async_handles[i]) { g_async_handles[i] = token; return; }
+    AcquireSRWLockExclusive(&g_async_lock);
+    if (bridge_async_find(token) < 0) {
+        if (g_async_count == g_async_cap) {
+            unsigned cap = g_async_cap ? g_async_cap * 2 : 64;
+            uint32_t *n = (uint32_t *)realloc(g_async_handles, cap * sizeof *n);
+            if (n) {
+                g_async_handles = n;
+                g_async_cap = cap;
+            }
+        }
+        if (g_async_count < g_async_cap)
+            g_async_handles[g_async_count++] = token;
+    }
+    ReleaseSRWLockExclusive(&g_async_lock);
 }
 
 static void bridge_forget_async_handle(uint32_t token)
 {
     int i;
-    for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (g_async_handles[i] == token) { g_async_handles[i] = 0; return; }
+    AcquireSRWLockExclusive(&g_async_lock);
+    i = bridge_async_find(token);
+    if (i >= 0)
+        g_async_handles[i] = g_async_handles[--g_async_count];
+    ReleaseSRWLockExclusive(&g_async_lock);
 }
 
 static int bridge_handle_is_async(uint32_t token)
 {
-    int i;
+    int found;
     if (!token)
         return 0;
-    for (i = 0; i < BRIDGE_ASYNC_MAX; i++)
-        if (g_async_handles[i] == token)
-            return 1;
-    return 0;
+    AcquireSRWLockShared(&g_async_lock);
+    found = bridge_async_find(token) >= 0;
+    ReleaseSRWLockShared(&g_async_lock);
+    return found;
 }
 
 /* Off unless RECOMP_ASYNC_IO is set, so the two behaviours stay comparable
