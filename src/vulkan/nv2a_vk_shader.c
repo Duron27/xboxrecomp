@@ -219,7 +219,10 @@ static const char *s_vs_prog =
     "    for (int k = 0; k < 16; k++)\n"
     "        vin[k] = ((cmask & (1u << uint(k))) != 0u) ? unpack_cmp(a_in[k]) : a_in[k];\n"
     "    for (int k = 0; k < 13; k++) {\n"
-    "        R[k] = vec4(0.0);\n"
+    /* oPos starts as (0,0,0,1), as in vsh_init_regs: a program may read its w
+     * before writing it (Star Wars Battlefront's 2D: with 0 every vertex came
+     * out just beyond the far plane and all of it was clipped). */
+    "        R[k] = k == 12 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0);\n"
     "        O[k] = (k == 3 || k == 4 || k >= 9) ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0);\n"
     "    }\n"
     "    a0 = 0;\n"

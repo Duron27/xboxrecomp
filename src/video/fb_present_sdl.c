@@ -231,6 +231,27 @@ void xbox_PvideoVblank(void)
     if (!__atomic_load_n(&s_running, __ATOMIC_ACQUIRE) || !s_frame_event)
         return;
     r = (volatile uint32_t *)XBOX_VA8(PV_APERTURE);
+    {   /* RECOMP_PVIDEO_TRACE=1: the overlay's registers whenever they change */
+        static int on = -1;
+        static uint32_t last[8];
+        static unsigned n, same;
+        if (on < 0)
+            on = getenv("RECOMP_PVIDEO_TRACE") != NULL;
+        if (on) {
+            uint32_t v[8] = { r[NV_PVIDEO_STOP / 4], r[NV_PVIDEO_BUFFER / 4],
+                              r[NV_PVIDEO_SIZE_IN / 4], r[NV_PVIDEO_SIZE_IN / 4 + 1],
+                              r[NV_PVIDEO_FORMAT / 4], r[NV_PVIDEO_FORMAT / 4 + 1],
+                              r[NV_PVIDEO_OFFSET / 4], r[NV_PVIDEO_OFFSET / 4 + 1] };
+            n++;
+            if (memcmp(v, last, sizeof v)) {
+                fprintf(stderr, "  [PVIDEO] vbl %u (+%u): stop %X buffer %X size %08X %08X fmt %08X %08X off %08X %08X shown %d bank %u\n",
+                        n, same, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], s_pv_on, s_pv_bank);
+                memcpy(last, v, sizeof v);
+                same = 0;
+            } else
+                same++;
+        }
+    }
     if (__atomic_load_n(&r[NV_PVIDEO_STOP / 4], __ATOMIC_ACQUIRE) & 1u) {
         __atomic_store_n(&r[NV_PVIDEO_STOP / 4], 0u, __ATOMIC_RELEASE);
         __atomic_and_fetch(&r[NV_PVIDEO_BUFFER / 4],

@@ -5935,7 +5935,7 @@ static void draw_primitive(void)
                 }
             }
             if ((s_gpu.xf_mode & 3) == 2) {
-                static const uint8_t rows[] = { 96, 97, 98, 99, 112, 113, 114, 115, 116 };
+                static const uint8_t rows[] = { 0, 1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 29, 30, 96, 97, 98, 99, 112, 113, 114, 115, 116 };
                 uint32_t r;
                 for (r = 0; r < sizeof rows; r++) {
                     const float *c = nv2a_vsh_constant(rows[r]);
