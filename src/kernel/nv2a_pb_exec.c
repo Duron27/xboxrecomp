@@ -710,6 +710,53 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
 
 static uint32_t surface_bpp(void);
 
+/* Every linear buffer drawn into since the last flip (frame_buffer_pick). */
+static struct { uint32_t offset, pitch, w, h, bpp; } s_flip_bufs[8];
+static uint32_t s_flip_nbufs;
+
+static void note_flip_buf(void)
+{
+    uint32_t i;
+
+    if (s_gpu.drawn_stale)
+        s_flip_nbufs = 0;
+    for (i = 0; i < s_flip_nbufs; i++)
+        if (s_flip_bufs[i].offset == s_gpu.color_offset)
+            break;
+    if (i == sizeof s_flip_bufs / sizeof s_flip_bufs[0])
+        return;
+    if (i == s_flip_nbufs)
+        s_flip_nbufs++;
+    s_flip_bufs[i].offset = s_gpu.color_offset;
+    s_flip_bufs[i].pitch = s_gpu.pitch;
+    s_flip_bufs[i].w = s_gpu.clip_w;
+    s_flip_bufs[i].h = s_gpu.clip_h;
+    s_flip_bufs[i].bpp = surface_bpp();
+}
+
+/* At a flip: the buffer drawn into last is not the frame when the title went
+ * back to a work buffer after finishing it. Halo 2's loading screen copies its
+ * work buffer to the back buffer, draws the logo there, blurs the work buffer
+ * for the next frame, and selects the back buffer again to swap it. So a
+ * selected buffer that was drawn into this frame, in the same shape, is the
+ * frame. (Most titles have the next buffer selected by now, not drawn yet.) */
+static void frame_buffer_pick(void)
+{
+    uint32_t i;
+
+    if (s_gpu.drawn_stale || !s_gpu.drawn_offset
+        || s_gpu.color_offset == s_gpu.drawn_offset)
+        return;
+    for (i = 0; i < s_flip_nbufs; i++)
+        if (s_flip_bufs[i].offset == s_gpu.color_offset
+            && s_flip_bufs[i].pitch == s_gpu.drawn_pitch
+            && s_flip_bufs[i].bpp == s_gpu.drawn_bpp
+            && s_flip_bufs[i].w == s_gpu.drawn_w && s_flip_bufs[i].h == s_gpu.drawn_h) {
+            s_gpu.drawn_offset = s_gpu.color_offset;
+            return;
+        }
+}
+
 static void note_drawn(void)
 {
 #if defined(__linux__) && !defined(__ORBIS__) && !defined(__XSDK__)
@@ -720,6 +767,7 @@ static void note_drawn(void)
     if (((s_gpu.format >> 8) & 0xF) == 2)
         return;
 #endif
+    note_flip_buf();
     if (!s_gpu.drawn_stale && s_gpu.drawn_offset
         && s_gpu.clip_w * s_gpu.clip_h < s_gpu.drawn_w * s_gpu.drawn_h)
         return;
@@ -7196,6 +7244,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         uint32_t stall_vbl;
         (void)flip_clock(stall_ns, &clock_ok);
         stall_vbl = s_walk_vbl;
+        frame_buffer_pick();
         if (s_ftrace == 2)
             fprintf(stderr, "[FTRACE] FLIP_STALL presenting %08X (color now %08X)%c",
                     s_gpu.drawn_offset, s_gpu.color_offset, 10);
